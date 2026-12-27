@@ -1,0 +1,1679 @@
+use crate::config::Config;
+use crate::paths::{
+    atomic_write_str, days_since_iso, estimate_tokens, extract_iso_date, extract_links_header,
+    find_project_memory_dir, global_memory_dir, list_md_files, list_md_files_with_archive,
+    read_clean, today_iso, MemoryFile,
+};
+use crate::secrets::detect_secrets;
+use crate::stats::{record_event, StatEvent};
+use regex::Regex;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub const LIMIT_INDEX: usize = 60;
+pub const LIMIT_ACTIVE: usize = 40;
+pub const LIMIT_TOPIC: usize = 150;
+
+pub fn global_index_md(today: &str) -> String {
+    format!(
+        "# Global AI Memory Index (All Projects)\n\nFast plain-Markdown cross-project memory. Open only the topic file needed via `read_file`.\n\n| Topic File | Keywords | Scope | Last Updated |\n| :--- | :--- | :--- | :--- |\n| [preferences.md](preferences.md) | style, workflow, testing, deploy | Coding style, UI taste, and engineering habits | {today} |\n| [projects-registry.md](projects-registry.md) | workspaces, repos, tools, paths | Active projects and workstation tool locations | {today} |\n"
+    )
+}
+
+pub fn global_preferences_md(today: &str) -> String {
+    format!(
+        "# User Preferences & Working Style\n\n_Last updated: {today}_\n\n## Engineering Habits\n- Keep edits focused, minimal, and backed by tests.\n- Prefer clean, maintainable architecture and clear error messages.\n- Add your personal coding, UI, testing, and deployment preferences here.\n"
+    )
+}
+
+pub fn global_projects_md(today: &str) -> String {
+    format!(
+        "# Active Projects & Tool Registry\n\n_Last updated: {today}_\n\n## Workspaces\n| Project | Local Path | Stack | Project Memory |\n| :--- | :--- | :--- | :--- |\n| Example App | `~/projects/example-app` | Rust / TypeScript | `.agents/memory/INDEX.md` |\n"
+    )
+}
+
+pub fn project_index_md(proj_name: &str, today: &str) -> String {
+    format!(
+        "# {proj_name} — Project Memory Index\n\nFast plain-Markdown project memory (~7 ms `read_file`). Open **only** the topic file(s) needed.\n\n| Topic File | Keywords | Covers | Last Updated |\n| :--- | :--- | :--- | :--- |\n| [lessons-and-gotchas.md](lessons-and-gotchas.md) | bugs, traps, fixes | Hard-won debugging landmines & permanent fixes | {today} |\n"
+    )
+}
+
+pub fn project_active_md(proj_name: &str, today: &str) -> String {
+    format!(
+        "# Active Hand-Off ({proj_name})\nStatus: IDLE\nUpdated: {today}\n\n- No active mid-task checklist.\n"
+    )
+}
+
+pub fn project_lessons_md(proj_name: &str, today: &str) -> String {
+    format!(
+        "# Lessons & Gotchas ({proj_name})\n\n_Last updated: {today}_\n\nFormat: `- [YYYY-MM-DD] **Symptom** -> Root Cause -> Permanent Fix`\n"
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct SectionDoc {
+    pub scope: String,
+    pub file: String,
+    pub full_path: String,
+    pub heading: String,
+    pub level: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub lines: Vec<String>,
+    pub file_chars: usize,
+    pub related_links: Vec<String>,
+    raw_lower: String,
+    heading_lower: String,
+    file_lower: String,
+    tokens: Vec<String>,
+    tf: HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenSavingsStat {
+    pub returned_chars: usize,
+    pub returned_tokens: usize,
+    pub full_chars: usize,
+    pub full_tokens: usize,
+    pub saved_tokens: usize,
+    pub saved_pct: f64,
+}
+
+impl TokenSavingsStat {
+    pub fn compute(returned_chars: usize, full_chars: usize) -> Self {
+        let returned_tokens = estimate_tokens(returned_chars);
+        let full_tokens = estimate_tokens(full_chars).max(returned_tokens);
+        let saved_tokens = full_tokens.saturating_sub(returned_tokens);
+        let saved_pct = if full_tokens == 0 {
+            0.0
+        } else {
+            ((saved_tokens as f64 / full_tokens as f64) * 1000.0).round() / 10.0
+        };
+        Self {
+            returned_chars,
+            returned_tokens,
+            full_chars,
+            full_tokens,
+            saved_tokens,
+            saved_pct,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchHit {
+    pub score: f64,
+    pub scope: String,
+    pub file: String,
+    pub path: String,
+    pub line: usize,
+    pub end_line: usize,
+    pub heading: String,
+    pub snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_section: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchOutcome {
+    pub hits: Vec<SearchHit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<TokenSavingsStat>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SectionOutline {
+    pub heading: String,
+    pub level: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub lines: usize,
+    pub est_tokens: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OutlineResult {
+    pub scope: String,
+    pub file: String,
+    pub path: String,
+    pub total_lines: usize,
+    pub total_chars: usize,
+    pub total_est_tokens: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
+    pub sections: Vec<SectionOutline>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReadSectionResult {
+    pub scope: String,
+    pub file: String,
+    pub path: String,
+    pub heading: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub content: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<String>,
+    pub stats: TokenSavingsStat,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileStat {
+    pub scope: String,
+    pub file: String,
+    pub lines: usize,
+    pub cap: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckIssue {
+    pub severity: String,
+    pub scope: String,
+    pub msg: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckReport {
+    pub ok: bool,
+    pub files: Vec<FileStat>,
+    pub issues: Vec<CheckIssue>,
+}
+
+fn tokenize(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+        .filter(|s| s.len() >= 2)
+        .map(|s| s.trim_matches('.').to_string())
+        .filter(|s| s.len() >= 2)
+        .collect()
+}
+
+/// Damerau-Levenshtein distance <= 1 fast check (typo-tolerant fuzzy matching for terms >= 4 chars).
+pub fn is_edit_distance_le_1(a: &str, b: &str) -> bool {
+    let ab: Vec<char> = a.chars().collect();
+    let bb: Vec<char> = b.chars().collect();
+    let la = ab.len();
+    let lb = bb.len();
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    if ab == bb {
+        return true;
+    }
+    let mut i = 0;
+    let mut j = 0;
+    let mut edits = 0;
+    while i < la && j < lb {
+        if ab[i] == bb[j] {
+            i += 1;
+            j += 1;
+        } else {
+            edits += 1;
+            if edits > 1 {
+                return false;
+            }
+            if i + 1 < la && j + 1 < lb && ab[i] == bb[j + 1] && ab[i + 1] == bb[j] {
+                i += 2;
+                j += 2;
+            } else if la > lb {
+                i += 1;
+            } else if lb > la {
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    if i < la || j < lb {
+        edits += 1;
+    }
+    edits <= 1
+}
+
+fn detect_fence_marker(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count >= 3 {
+        Some((first, count))
+    } else {
+        None
+    }
+}
+
+/// Splits Markdown content into sections, properly ignoring `# comments` inside fenced code blocks.
+pub fn split_sections(
+    scope: &str,
+    file: &str,
+    full_path: &str,
+    content: &str,
+) -> Vec<SectionDoc> {
+    let mut sections = Vec::new();
+    let mut cur_heading = "(top)".to_string();
+    let mut cur_level = 0usize;
+    let mut cur_start = 1usize;
+    let mut cur_lines: Vec<String> = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+
+    let file_chars = content.chars().count();
+    let related_links = extract_links_header(content);
+
+    let flush = |sections: &mut Vec<SectionDoc>,
+                 heading: String,
+                 level: usize,
+                 start_line: usize,
+                 lines: Vec<String>| {
+        if lines.is_empty() {
+            return;
+        }
+        let end_line = start_line + lines.len() - 1;
+        let joined = lines.join("\n");
+        let raw_lower = joined.to_lowercase();
+        let heading_lower = heading.to_lowercase();
+        let file_lower = file.to_lowercase();
+        let tokens = tokenize(&joined);
+        let mut tf = HashMap::new();
+        for tok in &tokens {
+            *tf.entry(tok.clone()).or_insert(0usize) += 1;
+        }
+        sections.push(SectionDoc {
+            scope: scope.to_string(),
+            file: file.to_string(),
+            full_path: full_path.to_string(),
+            heading,
+            level,
+            start_line,
+            end_line,
+            lines,
+            file_chars,
+            related_links: related_links.clone(),
+            raw_lower,
+            heading_lower,
+            file_lower,
+            tokens,
+            tf,
+        });
+    };
+
+    for (i, line) in content.lines().enumerate() {
+        let trimmed = line.trim_start();
+
+        if let Some((f_char, f_len)) = active_fence {
+            if let Some((c, len)) = detect_fence_marker(trimmed) {
+                let rest = trimmed[len..].trim();
+                if c == f_char && len >= f_len && rest.is_empty() {
+                    active_fence = None;
+                }
+            }
+            cur_lines.push(line.to_string());
+            continue;
+        } else if let Some((c, len)) = detect_fence_marker(trimmed) {
+            active_fence = Some((c, len));
+            cur_lines.push(line.to_string());
+            continue;
+        }
+
+        let heading_level = if trimmed.starts_with("### ") {
+            3
+        } else if trimmed.starts_with("## ") {
+            2
+        } else if trimmed.starts_with("# ") {
+            1
+        } else {
+            0
+        };
+
+        if heading_level > 0 && trimmed.len() > heading_level + 1 {
+            if !cur_lines.is_empty() {
+                flush(
+                    &mut sections,
+                    cur_heading,
+                    cur_level,
+                    cur_start,
+                    std::mem::take(&mut cur_lines),
+                );
+            }
+            cur_heading = trimmed[heading_level..].trim().to_string();
+            cur_level = heading_level;
+            cur_start = i + 1;
+            cur_lines.push(line.to_string());
+        } else {
+            cur_lines.push(line.to_string());
+        }
+    }
+    if !cur_lines.is_empty() {
+        flush(&mut sections, cur_heading, cur_level, cur_start, cur_lines);
+    }
+    sections
+}
+
+pub fn outline_file(file: &MemoryFile) -> Result<OutlineResult, String> {
+    let content =
+        read_clean(&file.full_path).ok_or_else(|| format!("Failed reading {}", file.full_path.display()))?;
+    let total_lines = content.lines().count();
+    let total_chars = content.chars().count();
+    let links = extract_links_header(&content);
+    let secs = split_sections(
+        &file.scope,
+        &file.rel_name,
+        &file.full_path.to_string_lossy(),
+        &content,
+    );
+    let sections = secs
+        .into_iter()
+        .map(|s| {
+            let sec_chars: usize = s.lines.iter().map(|l| l.chars().count() + 1).sum();
+            SectionOutline {
+                heading: s.heading,
+                level: s.level,
+                start_line: s.start_line,
+                end_line: s.end_line,
+                lines: s.lines.len(),
+                est_tokens: estimate_tokens(sec_chars),
+            }
+        })
+        .collect();
+
+    Ok(OutlineResult {
+        scope: file.scope.clone(),
+        file: file.rel_name.clone(),
+        path: file.full_path.to_string_lossy().to_string(),
+        total_lines,
+        total_chars,
+        total_est_tokens: estimate_tokens(total_chars),
+        links,
+        sections,
+    })
+}
+
+pub fn read_section(file: &MemoryFile, query: &str) -> Result<ReadSectionResult, String> {
+    let content =
+        read_clean(&file.full_path).ok_or_else(|| format!("Failed reading {}", file.full_path.display()))?;
+    let secs = split_sections(
+        &file.scope,
+        &file.rel_name,
+        &file.full_path.to_string_lossy(),
+        &content,
+    );
+    let q_clean = query.trim().trim_start_matches('#').trim().to_lowercase();
+    if q_clean.is_empty() {
+        return Err("Section heading query cannot be empty.".into());
+    }
+
+    let matched = secs
+        .iter()
+        .find(|s| s.heading_lower == q_clean)
+        .or_else(|| secs.iter().find(|s| s.heading_lower.contains(&q_clean)))
+        .or_else(|| {
+            let q_terms = tokenize(&q_clean);
+            if q_terms.is_empty() {
+                return None;
+            }
+            secs.iter()
+                .filter_map(|s| {
+                    let h_terms = tokenize(&s.heading_lower);
+                    let score: usize = q_terms
+                        .iter()
+                        .filter(|qt| {
+                            h_terms.iter().any(|ht| {
+                                ht == *qt
+                                    || ht.contains(qt.as_str())
+                                    || (qt.len() >= 4
+                                        && ht.len() >= 4
+                                        && is_edit_distance_le_1(qt, ht))
+                            })
+                        })
+                        .count();
+                    if score > 0 {
+                        Some((score, s))
+                    } else {
+                        None
+                    }
+                })
+                .max_by_key(|(sc, _)| *sc)
+                .map(|(_, s)| s)
+        });
+
+    let Some(sec) = matched else {
+        let avail: Vec<String> = secs.iter().map(|s| format!("\"{}\"", s.heading)).collect();
+        return Err(format!(
+            "No section matching \"{query}\" in {}. Available headings: {}",
+            file.rel_name,
+            avail.join(", ")
+        ));
+    };
+
+    let body = sec.lines.join("\n");
+    let stats = TokenSavingsStat::compute(body.chars().count(), sec.file_chars);
+    Ok(ReadSectionResult {
+        scope: sec.scope.clone(),
+        file: sec.file.clone(),
+        path: sec.full_path.clone(),
+        heading: sec.heading.clone(),
+        start_line: sec.start_line,
+        end_line: sec.end_line,
+        content: body,
+        related: sec.related_links.clone(),
+        stats,
+    })
+}
+
+fn clip_section_chars(lines: &[String], max_chars: usize, start_line: usize, end_line: usize) -> String {
+    let joined = lines.join("\n");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let mut out = String::new();
+    let budget = max_chars.saturating_sub(90);
+    for line in lines {
+        let add = line.chars().count() + usize::from(!out.is_empty());
+        if out.chars().count() + add > budget && !out.is_empty() {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if out.is_empty() {
+        out = joined.chars().take(budget).collect();
+    }
+    format!(
+        "{out}\n... [clipped at {max_chars} chars; full section is L{start_line}-L{end_line}]"
+    )
+}
+
+pub fn run_search(
+    query: &str,
+    workspace: &Path,
+    scope: &str,
+    limit: usize,
+    expand_top: bool,
+    include_archive: bool,
+    max_chars: Option<usize>,
+) -> SearchOutcome {
+    let terms = tokenize(query);
+    if terms.is_empty() {
+        return SearchOutcome {
+            hits: Vec::new(),
+            stats: None,
+        };
+    }
+    let phrase = query.trim().to_lowercase();
+
+    let mut files = Vec::new();
+    if scope != "global" {
+        if let Some(proj_dir) = find_project_memory_dir(workspace, false) {
+            files.extend(list_md_files_with_archive(&proj_dir, "project", include_archive));
+        }
+    }
+    if scope != "project" {
+        files.extend(list_md_files_with_archive(
+            &global_memory_dir(),
+            "global",
+            include_archive,
+        ));
+    }
+
+    let mut docs = Vec::new();
+    for f in files {
+        if let Some(text) = read_clean(&f.full_path) {
+            docs.extend(split_sections(
+                &f.scope,
+                &f.rel_name,
+                &f.full_path.to_string_lossy(),
+                &text,
+            ));
+        }
+    }
+    if docs.is_empty() {
+        return SearchOutcome {
+            hits: Vec::new(),
+            stats: None,
+        };
+    }
+
+    let n_docs = docs.len() as f64;
+    let avg_dl = (docs.iter().map(|d| d.tokens.len()).sum::<usize>() as f64 / n_docs).max(1.0);
+    let mut df: HashMap<String, usize> = HashMap::new();
+    for d in &docs {
+        let uniq: HashSet<&String> = d.tf.keys().collect();
+        for tok in uniq {
+            *df.entry(tok.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let k1 = 1.5f64;
+    let b = 0.75f64;
+    let mut scored: Vec<(f64, usize)> = Vec::new();
+
+    for (idx, doc) in docs.iter().enumerate() {
+        let dl = doc.tokens.len().max(1) as f64;
+        let mut score = 0.0f64;
+        let mut matched_terms = 0usize;
+
+        for q in &terms {
+            let exact_tf = doc.tf.get(q).copied().unwrap_or(0) as f64;
+            let substr_hit = doc.raw_lower.contains(q.as_str());
+            let file_hit = doc.file_lower.contains(q.as_str());
+            let head_hit = doc.heading_lower.contains(q.as_str());
+
+            let mut fuzzy_tf = 0.0f64;
+            if exact_tf == 0.0 && !substr_hit && q.len() >= 4 {
+                for (tok, &cnt) in &doc.tf {
+                    if tok.len() >= 4 && is_edit_distance_le_1(q, tok) {
+                        fuzzy_tf += (cnt as f64) * 0.65;
+                    }
+                }
+            }
+
+            let eff_tf = if exact_tf > 0.0 {
+                exact_tf
+            } else if substr_hit {
+                1.0
+            } else {
+                fuzzy_tf
+            };
+
+            if eff_tf > 0.0 || file_hit || head_hit {
+                matched_terms += 1;
+                let doc_freq = df.get(q).copied().unwrap_or(1) as f64;
+                let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
+                    .ln()
+                    .max(0.2);
+                let bm25 = idf
+                    * ((eff_tf * (k1 + 1.0)) / (eff_tf + k1 * (1.0 - b + b * (dl / avg_dl))));
+                score += bm25 * 3.0;
+                if head_hit {
+                    score += 4.5;
+                }
+                if file_hit {
+                    score += 3.0;
+                }
+            }
+        }
+
+        if matched_terms == 0 {
+            continue;
+        }
+        if terms.len() > 1 && matched_terms == terms.len() {
+            score *= 1.65;
+        }
+        if !phrase.is_empty() && doc.raw_lower.contains(&phrase) {
+            score += 4.0;
+        }
+        scored.push((score, idx));
+    }
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut top_stats = None;
+    let hits: Vec<SearchHit> = scored
+        .into_iter()
+        .take(limit)
+        .enumerate()
+        .map(|(rank, (score, idx))| {
+            let doc = &docs[idx];
+            let mut best_offset = 0usize;
+            let mut best_line = doc.heading.clone();
+            for (li, line) in doc.lines.iter().enumerate() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                let low = t.to_lowercase();
+                if terms.iter().any(|q| low.contains(q.as_str())) {
+                    best_offset = li;
+                    best_line = t.to_string();
+                    break;
+                }
+            }
+            if best_line == doc.heading {
+                if let Some((li, line)) = doc
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .find(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                {
+                    best_offset = li;
+                    best_line = line.trim().to_string();
+                }
+            }
+            let compact: String = best_line
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(140)
+                .collect();
+
+            let full_section = if expand_top && rank == 0 {
+                let expanded = match max_chars {
+                    Some(cap) => clip_section_chars(&doc.lines, cap, doc.start_line, doc.end_line),
+                    None => doc.lines.join("\n"),
+                };
+                top_stats = Some(TokenSavingsStat::compute(
+                    expanded.chars().count(),
+                    doc.file_chars,
+                ));
+                Some(expanded)
+            } else {
+                None
+            };
+
+            SearchHit {
+                score: (score * 10.0).round() / 10.0,
+                scope: doc.scope.clone(),
+                file: doc.file.clone(),
+                path: doc.full_path.clone(),
+                line: doc.start_line + best_offset,
+                end_line: doc.end_line,
+                heading: doc.heading.clone(),
+                snippet: compact,
+                full_section,
+                related: if rank == 0 {
+                    doc.related_links.clone()
+                } else {
+                    Vec::new()
+                },
+            }
+        })
+        .collect();
+
+    SearchOutcome {
+        hits,
+        stats: top_stats,
+    }
+}
+
+pub fn cmd_init(workspace: &Path) -> Result<String, String> {
+    let ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mem_dir = ws.join(".agents").join("memory");
+    let proj_name = ws
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "project".into());
+    let today = today_iso();
+
+    fs::create_dir_all(&mem_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", mem_dir.display()))?;
+
+    let write_if_missing = |name: &str, content: String| -> Result<(), String> {
+        let fp = mem_dir.join(name);
+        if !fp.exists() {
+            atomic_write_str(&fp, &content)?;
+        }
+        Ok(())
+    };
+
+    write_if_missing("INDEX.md", project_index_md(&proj_name, &today))?;
+    write_if_missing("ACTIVE.md", project_active_md(&proj_name, &today))?;
+    write_if_missing("lessons-and-gotchas.md", project_lessons_md(&proj_name, &today))?;
+
+    let gitignore = ws.join(".gitignore");
+    let entry = ".agents/memory/local/";
+    if gitignore.is_file() {
+        let cur = fs::read_to_string(&gitignore).unwrap_or_default();
+        if !cur.contains(entry) {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&gitignore)
+                .map_err(|e| format!("Failed updating .gitignore: {e}"))?;
+            let _ = writeln!(f, "\n# Private machine-local AI memory scratch\n{entry}");
+        }
+    }
+
+    Ok(format!("Initialized project memory at {}", mem_dir.display()))
+}
+
+fn require_project_mem_dir(workspace: &Path) -> Result<PathBuf, String> {
+    if let Some(dir) = find_project_memory_dir(workspace, false) {
+        return Ok(dir);
+    }
+    Err(format!(
+        "No project memory directory (.agents/memory/) found for {}. Run `agy-fast-mem init \"{}\"` first.",
+        workspace.display(),
+        workspace.display()
+    ))
+}
+
+fn normalize_symptom(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn has_duplicate_symptom(content: &str, symptom_norm: &str) -> bool {
+    for line in content.lines() {
+        let t = line.trim();
+        if let Some(start) = t.find("**") {
+            let rest = &t[start + 2..];
+            if let Some(end) = rest.find("**") {
+                if normalize_symptom(&rest[..end]) == symptom_norm {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn refresh_last_updated(content: &str, today: &str) -> String {
+    let mut updated = false;
+    let lines: Vec<String> = content
+        .lines()
+        .map(|line| {
+            let low = line.to_lowercase();
+            if !updated && low.contains("last updated:") {
+                if let Some(old_dt) = extract_iso_date(line) {
+                    updated = true;
+                    return line.replacen(old_dt, today, 1);
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+    let mut joined = lines.join("\n");
+    if content.ends_with('\n') || !joined.is_empty() {
+        joined.push('\n');
+    }
+    joined
+}
+
+pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Result<String, String> {
+    let sym = symptom.trim();
+    let cau = cause.trim();
+    let fx = fix.trim();
+    if sym.is_empty() || cau.is_empty() || fx.is_empty() {
+        return Err("Usage: lesson \"<symptom>\" \"<root cause>\" \"<fix>\" [workspace]".into());
+    }
+
+    let mem_dir = require_project_mem_dir(workspace)?;
+    let today = today_iso();
+    let entry = format!("- [{today}] **{sym}** -> {cau} -> {fx}");
+
+    let hits = detect_secrets(&entry);
+    if !hits.is_empty() {
+        record_event(&StatEvent::secret_blocked("lesson"));
+        let labels: Vec<&str> = hits.iter().map(|h| h.label).collect();
+        return Err(format!(
+            "Blocked potential secret ({}) from being written to lessons-and-gotchas.md.",
+            labels.join(", ")
+        ));
+    }
+
+    let target = mem_dir.join("lessons-and-gotchas.md");
+    let proj_name = mem_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "project".into());
+
+    let existing =
+        read_clean(&target).unwrap_or_else(|| project_lessons_md(&proj_name, &today));
+    let sym_norm = normalize_symptom(sym);
+    if has_duplicate_symptom(&existing, &sym_norm) {
+        return Ok(format!("Already recorded (duplicate symptom): **{sym}**"));
+    }
+
+    let mut next_body = refresh_last_updated(&existing, &today);
+    if !next_body.ends_with('\n') {
+        next_body.push('\n');
+    }
+    next_body.push_str(&entry);
+    next_body.push('\n');
+
+    atomic_write_str(&target, &next_body)?;
+    Ok(format!("Recorded lesson in {}:\n  {entry}", target.display()))
+}
+
+pub fn cmd_handoff(
+    workspace: &Path,
+    status: &str,
+    goal: Option<&str>,
+    next_items: &[String],
+    blockers: Option<&str>,
+) -> Result<String, String> {
+    let st_low = status.trim().to_lowercase();
+    if st_low != "active" && st_low != "idle" {
+        return Err("Invalid --status value. Expected `active` or `idle`.".into());
+    }
+
+    let mem_dir = require_project_mem_dir(workspace)?;
+    let proj_name = mem_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "project".into());
+    let today = today_iso();
+
+    let body = if st_low == "idle" {
+        format!(
+            "# Active Hand-Off ({proj_name})\nStatus: IDLE\nUpdated: {today}\n\n- No active mid-task checklist.\n"
+        )
+    } else {
+        let mut lines = vec![
+            format!("# Active Hand-Off ({proj_name})"),
+            "Status: ACTIVE".to_string(),
+            format!("Updated: {today}"),
+            String::new(),
+        ];
+        if let Some(g) = goal.map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push("## Goal".to_string());
+            lines.push(format!("- {g}"));
+            lines.push(String::new());
+        }
+        if !next_items.is_empty() {
+            lines.push("## Next".to_string());
+            for item in next_items.iter().take(6) {
+                let t = item.trim();
+                if !t.is_empty() {
+                    lines.push(format!("- {t}"));
+                }
+            }
+            lines.push(String::new());
+        }
+        if let Some(b) = blockers.map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push("## Blockers".to_string());
+            lines.push(format!("- {b}"));
+            lines.push(String::new());
+        }
+        if goal.is_none() && next_items.is_empty() && blockers.is_none() {
+            lines.push("- In progress (set --goal / --next to record exact hand-off details).".to_string());
+            lines.push(String::new());
+        }
+        lines.join("\n")
+    };
+
+    let hits = detect_secrets(&body);
+    if !hits.is_empty() {
+        record_event(&StatEvent::secret_blocked("handoff"));
+        let labels: Vec<&str> = hits.iter().map(|h| h.label).collect();
+        return Err(format!(
+            "Blocked potential secret ({}) from being written to ACTIVE.md.",
+            labels.join(", ")
+        ));
+    }
+
+    let target = mem_dir.join("ACTIVE.md");
+    atomic_write_str(&target, &body)?;
+    Ok(format!(
+        "Updated {} -> Status: {} ({} lines)",
+        target.display(),
+        if st_low == "idle" { "IDLE" } else { "ACTIVE" },
+        body.lines().count()
+    ))
+}
+
+fn dated_bullet_iso(line: &str) -> Option<&str> {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return None;
+    }
+    let rest = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "))?;
+    let trimmed = rest.trim_start();
+    if let Some(after_bracket) = trimmed.strip_prefix('[') {
+        if after_bracket.len() >= 11 && after_bracket.as_bytes()[10] == b']' {
+            return extract_iso_date(&after_bracket[..10]);
+        }
+    }
+    None
+}
+
+pub fn cmd_archive(
+    target_file: Option<&str>,
+    all: bool,
+    workspace: &Path,
+    older_than_days: i64,
+    dry_run: bool,
+) -> Result<String, String> {
+    if !all && target_file.is_none() {
+        return Err("Specify a filename or `--all` for archive.".into());
+    }
+
+    let mem_dir = require_project_mem_dir(workspace)?;
+    let candidates: Vec<(String, PathBuf)> = if all {
+        list_md_files(&mem_dir, "project")
+            .into_iter()
+            .filter(|f| {
+                !f.rel_name.starts_with("local/")
+                    && f.rel_name != "INDEX.md"
+                    && f.rel_name != "ACTIVE.md"
+            })
+            .map(|f| (f.rel_name, f.full_path))
+            .collect()
+    } else {
+        let raw = target_file.unwrap().trim();
+        let name = if raw.to_lowercase().ends_with(".md") {
+            raw.to_string()
+        } else {
+            format!("{raw}.md")
+        };
+        let path = mem_dir.join(&name);
+        if !path.is_file() {
+            return Err(format!("Memory file not found: {}", path.display()));
+        }
+        vec![(name, path)]
+    };
+
+    let today = today_iso();
+    let archive_dir = mem_dir.join("archive");
+    let mut total_moved = 0usize;
+    let mut out_lines = Vec::new();
+
+    for (rel_name, path) in candidates {
+        let Some(content) = read_clean(&path) else {
+            continue;
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        let mut kept: Vec<String> = Vec::new();
+        let mut archived: Vec<String> = Vec::new();
+        let mut moved_entries = 0usize;
+
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            let is_old = dated_bullet_iso(line)
+                .and_then(days_since_iso)
+                .map(|age| age > older_than_days)
+                .unwrap_or(false);
+
+            if is_old {
+                moved_entries += 1;
+                archived.push(line.to_string());
+                i += 1;
+                while i < lines.len() {
+                    let next = lines[i];
+                    if (next.starts_with("  ") || next.starts_with('\t')) && !next.trim().is_empty()
+                    {
+                        archived.push(next.to_string());
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                kept.push(line.to_string());
+                i += 1;
+            }
+        }
+
+        if moved_entries == 0 {
+            continue;
+        }
+        total_moved += moved_entries;
+
+        if dry_run {
+            out_lines.push(format!(
+                "[DRY RUN] Would archive {moved_entries} entry(ies) from {rel_name} -> archive/{rel_name} (older than {older_than_days}d)"
+            ));
+            for preview in archived.iter().take(5) {
+                out_lines.push(format!("  {preview}"));
+            }
+            continue;
+        }
+
+        fs::create_dir_all(&archive_dir)
+            .map_err(|e| format!("Failed creating {}: {e}", archive_dir.display()))?;
+        let dest = archive_dir.join(&rel_name);
+        let mut arch_body =
+            read_clean(&dest).unwrap_or_else(|| format!("# Archived Memory — {rel_name}\n"));
+        if !arch_body.ends_with('\n') {
+            arch_body.push('\n');
+        }
+        arch_body.push_str(&format!("\n## Archived {today}\n"));
+        for l in &archived {
+            arch_body.push_str(l);
+            arch_body.push('\n');
+        }
+        atomic_write_str(&dest, &arch_body)?;
+
+        let mut kept_body = kept.join("\n");
+        if !kept_body.ends_with('\n') {
+            kept_body.push('\n');
+        }
+        let kept_body = refresh_last_updated(&kept_body, &today);
+        atomic_write_str(&path, &kept_body)?;
+
+        out_lines.push(format!(
+            "Archived {moved_entries} entry(ies) from {rel_name} -> {} (older than {older_than_days}d)",
+            dest.display()
+        ));
+    }
+
+    if total_moved == 0 {
+        out_lines.push(format!(
+            "No dated entries older than {older_than_days}d found to archive."
+        ));
+    } else if dry_run {
+        out_lines.push(format!(
+            "Dry run complete: {total_moved} total entry(ies) eligible for archiving."
+        ));
+    }
+    Ok(out_lines.join("\n"))
+}
+
+fn link_target_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\[[^\]]*\]\(([^)#\s]+\.md)\)").expect("valid link regex"))
+}
+
+fn date_meta_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:Last updated|Verified|Updated):\s*(20\d{2}-\d{2}-\d{2})")
+            .expect("valid date regex")
+    })
+}
+
+pub fn check_store_with_stale(
+    dir: &Path,
+    label: &str,
+    stale_days: i64,
+) -> (Vec<FileStat>, Vec<CheckIssue>) {
+    let mut stats = Vec::new();
+    let mut issues = Vec::new();
+    if !dir.exists() {
+        return (stats, issues);
+    }
+
+    let index_path = dir.join("INDEX.md");
+    let index_text = read_clean(&index_path);
+    if index_text.is_none() {
+        issues.push(CheckIssue {
+            severity: "error".into(),
+            scope: label.into(),
+            msg: "Missing INDEX.md".into(),
+        });
+    }
+
+    if let Some(ref idx) = index_text {
+        for cap in link_target_re().captures_iter(idx) {
+            let target = &cap[1];
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("file://")
+            {
+                continue;
+            }
+            if !dir.join(target).exists() {
+                issues.push(CheckIssue {
+                    severity: "error".into(),
+                    scope: label.into(),
+                    msg: format!("Broken INDEX.md link: {target}"),
+                });
+            }
+        }
+    }
+
+    let index_low = index_text.as_deref().unwrap_or("").to_lowercase();
+    for f in list_md_files(dir, label) {
+        let content = read_clean(&f.full_path).unwrap_or_default();
+        let trimmed = content.trim();
+        let line_count = if trimmed.is_empty() {
+            0
+        } else {
+            trimmed.lines().count()
+        };
+        let is_local = f.rel_name.starts_with("local/");
+        let cap = if f.rel_name == "INDEX.md" {
+            LIMIT_INDEX
+        } else if f.rel_name == "ACTIVE.md" {
+            LIMIT_ACTIVE
+        } else {
+            LIMIT_TOPIC
+        };
+
+        stats.push(FileStat {
+            scope: f.scope.clone(),
+            file: f.rel_name.clone(),
+            lines: line_count,
+            cap,
+        });
+
+        if line_count > cap {
+            issues.push(CheckIssue {
+                severity: "warn".into(),
+                scope: label.into(),
+                msg: format!("{} is {line_count} lines (cap {cap})", f.rel_name),
+            });
+        }
+
+        if !is_local
+            && f.rel_name != "INDEX.md"
+            && f.rel_name != "ACTIVE.md"
+            && index_text.is_some()
+            && !index_low.contains(&f.rel_name.to_lowercase())
+        {
+            issues.push(CheckIssue {
+                severity: "warn".into(),
+                scope: label.into(),
+                msg: format!("Orphan file not listed in INDEX.md: {}", f.rel_name),
+            });
+        }
+
+        for target in extract_links_header(&content) {
+            if !dir.join(&target).is_file() {
+                issues.push(CheckIssue {
+                    severity: "error".into(),
+                    scope: label.into(),
+                    msg: format!("Broken Links: target `{target}` in {}", f.rel_name),
+                });
+            }
+        }
+
+        if f.rel_name != "INDEX.md" {
+            if let Some(cap_dt) = date_meta_re().captures(&content) {
+                if let Some(age) = days_since_iso(&cap_dt[1]) {
+                    if age > stale_days {
+                        issues.push(CheckIssue {
+                            severity: "warn".into(),
+                            scope: label.into(),
+                            msg: format!(
+                                "{} last verified {age}d ago (>{stale_days}d)",
+                                f.rel_name
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        for hit in detect_secrets(&content) {
+            issues.push(CheckIssue {
+                severity: "error".into(),
+                scope: label.into(),
+                msg: format!(
+                    "SECRET LEAK ({}) in {}:{}",
+                    hit.label, f.rel_name, hit.line
+                ),
+            });
+        }
+    }
+
+    (stats, issues)
+}
+
+pub fn run_check(workspace: &Path) -> CheckReport {
+    let cfg = Config::load();
+    let (mut files, mut issues) =
+        check_store_with_stale(&global_memory_dir(), "global", cfg.stale_topic_days);
+    for w in cfg.warnings {
+        issues.push(CheckIssue {
+            severity: "warn".into(),
+            scope: "config".into(),
+            msg: w,
+        });
+    }
+    if let Some(proj_dir) = find_project_memory_dir(workspace, false) {
+        let (p_files, p_issues) =
+            check_store_with_stale(&proj_dir, "project", cfg.stale_topic_days);
+        files.extend(p_files);
+        issues.extend(p_issues);
+    }
+    let has_errors = issues.iter().any(|i| i.severity == "error");
+    CheckReport {
+        ok: !has_errors,
+        files,
+        issues,
+    }
+}
+
+/// Fast `<1ms` post-edit memory sanity helper for `apply_edits`.
+pub fn check_memory_file_sanity(path: &Path, content: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let line_count = content.trim().lines().count();
+    let cap = if name.eq_ignore_ascii_case("INDEX.md") {
+        LIMIT_INDEX
+    } else if name.eq_ignore_ascii_case("ACTIVE.md") {
+        LIMIT_ACTIVE
+    } else {
+        LIMIT_TOPIC
+    };
+    if line_count > cap {
+        warnings.push(format!("{name} is {line_count} lines (cap {cap})"));
+    }
+    if let Some(dir) = path.parent() {
+        for target in extract_links_header(content) {
+            if !dir.join(&target).is_file() {
+                warnings.push(format!("broken Links: target `{target}` in {name}"));
+            }
+        }
+    }
+    warnings
+}
+
+// --- Zero-regex SessionStart compression & scanning helpers ---
+
+pub fn extract_verified_date(content: &str) -> Option<&str> {
+    for line in content.lines().take(25) {
+        let low = line.to_lowercase();
+        if let Some(pos) = low.find("last updated:") {
+            if let Some(dt) = extract_iso_date(&line[pos + "last updated:".len()..]) {
+                return Some(dt);
+            }
+        }
+        if let Some(pos) = low.find("verified:") {
+            if let Some(dt) = extract_iso_date(&line[pos + "verified:".len()..]) {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}
+
+pub fn is_active_idle(text: &str) -> bool {
+    for line in text.lines().take(12) {
+        let trimmed = line.trim();
+        let low = trimmed.to_lowercase();
+        if let Some(rest) = low.strip_prefix("status:") {
+            let status_tok = rest
+                .trim()
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .next()
+                .unwrap_or("");
+            if status_tok == "idle" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn extract_active_updated(text: &str) -> Option<&str> {
+    for line in text.lines().take(12) {
+        let trimmed = line.trim();
+        let low = trimmed.to_lowercase();
+        if let Some(rest) = low.strip_prefix("updated:") {
+            let offset = trimmed.len() - rest.len();
+            if let Some(dt) = extract_iso_date(&trimmed[offset..]) {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}
+
+fn quick_health_scan(
+    mem_dir: &Path,
+    index_content: &str,
+    prefix: &str,
+    stale_topic_days: i64,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Ok(entries) = fs::read_dir(mem_dir) else {
+        return warnings;
+    };
+    let index_low = index_content.to_lowercase();
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".md") || name == "INDEX.md" || name == "ACTIVE.md" {
+            continue;
+        }
+        if !index_low.contains(&name.to_lowercase()) {
+            warnings.push(format!("{prefix} orphan not in INDEX.md: {name}"));
+        }
+        let content = read_clean(&path).unwrap_or_default();
+        let line_count = content.trim().lines().count();
+        if line_count > LIMIT_TOPIC {
+            warnings.push(format!("{prefix} {name} is {line_count} lines (cap {LIMIT_TOPIC})"));
+        }
+        if let Some(dt) = extract_verified_date(&content) {
+            if let Some(age) = days_since_iso(dt) {
+                if age > stale_topic_days {
+                    warnings.push(format!("{prefix} {name} stale ({age}d old)"));
+                }
+            }
+        }
+    }
+    warnings
+}
+
+fn extract_md_target(cell: &str) -> String {
+    let t = cell.trim().trim_matches('`');
+    if let (Some(lb), Some(rb)) = (t.find("]("), t.rfind(')')) {
+        if rb > lb + 2 {
+            let target = t[lb + 2..rb].trim();
+            if !target.is_empty() {
+                return target.to_string();
+            }
+        }
+    }
+    t.to_string()
+}
+
+fn is_separator_cell(cell: &str) -> bool {
+    let t = cell.trim();
+    !t.is_empty() && t.chars().all(|c| matches!(c, '-' | ':' | ' '))
+}
+
+pub fn compress_index_md(content: &str) -> Vec<String> {
+    let mut table_rows = Vec::new();
+    let mut seen_header = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        let inner = trimmed.trim_matches('|');
+        let cells: Vec<&str> = inner.split('|').map(str::trim).collect();
+        if cells.len() < 2 {
+            continue;
+        }
+        if cells.iter().all(|c| is_separator_cell(c)) {
+            seen_header = true;
+            continue;
+        }
+        let first_low = cells[0].to_lowercase();
+        if !seen_header
+            && (first_low.contains("topic")
+                || first_low.contains("file")
+                || first_low == "name"
+                || first_low == "doc")
+        {
+            continue;
+        }
+        let file_name = extract_md_target(cells[0]);
+        if file_name.is_empty() {
+            continue;
+        }
+        let formatted = match cells.len() {
+            2 => {
+                if cells[1].is_empty() {
+                    file_name
+                } else {
+                    format!("{file_name} | {}", cells[1])
+                }
+            }
+            3 => {
+                if let Some(dt) = extract_iso_date(cells[2]) {
+                    format!("{file_name} | {} ({dt})", cells[1])
+                } else {
+                    format!("{file_name} | {} | {}", cells[1], cells[2])
+                }
+            }
+            _ => {
+                let kw = cells[1];
+                let desc = cells[2];
+                let dt = extract_iso_date(cells[3]);
+                let mut parts = vec![file_name];
+                if !kw.is_empty() {
+                    parts.push(kw.to_string());
+                }
+                if !desc.is_empty() {
+                    parts.push(desc.to_string());
+                }
+                let joined = parts.join(" | ");
+                if let Some(d) = dt {
+                    format!("{joined} ({d})")
+                } else {
+                    joined
+                }
+            }
+        };
+        table_rows.push(formatted);
+    }
+
+    if !table_rows.is_empty() {
+        return table_rows;
+    }
+
+    let mut bullets = Vec::new();
+    for line in content.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                bullets.push(clean.to_string());
+            }
+        }
+    }
+    if !bullets.is_empty() {
+        return bullets;
+    }
+
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+pub fn format_active_markdown(
+    active_text: &str,
+    proj_name: &str,
+    stale_active_days: i64,
+) -> Option<String> {
+    let trimmed = active_text.trim();
+    if trimmed.is_empty() || is_active_idle(trimmed) {
+        return None;
+    }
+    let stale_tag = extract_active_updated(trimmed)
+        .and_then(days_since_iso)
+        .filter(|&age| age > stale_active_days)
+        .map(|age| format!(" [STALE HAND-OFF: {age}d old — confirm with user before resuming]"))
+        .unwrap_or_default();
+    let clipped: String = trimmed.lines().take(40).collect::<Vec<_>>().join("\n");
+    Some(format!("### Active Hand-Off ({proj_name}){stale_tag}\n{clipped}"))
+}
+
+pub fn format_active_compact(
+    active_text: &str,
+    proj_name: &str,
+    stale_active_days: i64,
+) -> Option<String> {
+    let trimmed = active_text.trim();
+    if trimmed.is_empty() || is_active_idle(trimmed) {
+        return None;
+    }
+    let updated = extract_active_updated(trimmed);
+    let stale_tag = updated
+        .and_then(days_since_iso)
+        .filter(|&age| age > stale_active_days)
+        .map(|age| format!(" [STALE HAND-OFF: {age}d old — confirm before resuming]"))
+        .unwrap_or_default();
+
+    let mut goal: Option<String> = None;
+    let mut next_items: Vec<String> = Vec::new();
+    let mut blockers: Option<String> = None;
+    let mut fallback_lines: Vec<String> = Vec::new();
+    let mut cur_section = "";
+
+    for line in trimmed.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("# ") {
+            continue;
+        }
+        let low = t.to_lowercase();
+        if low.starts_with("status:") || low.starts_with("updated:") {
+            continue;
+        }
+        if low.starts_with("## ") {
+            if low.contains("goal") {
+                cur_section = "goal";
+            } else if low.contains("next") {
+                cur_section = "next";
+            } else if low.contains("blocker") {
+                cur_section = "blockers";
+            } else {
+                cur_section = "";
+            }
+            continue;
+        }
+        let clean = t.trim_start_matches(['-', '*', ' ']).trim().to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(rest) = low.strip_prefix("goal:") {
+            let off = clean.len().saturating_sub(rest.len());
+            let val = clean[off..].trim();
+            if !val.is_empty() {
+                goal = Some(val.to_string());
+                continue;
+            }
+        }
+        if let Some(rest) = low.strip_prefix("blockers:") {
+            let off = clean.len().saturating_sub(rest.len());
+            let val = clean[off..].trim();
+            if !val.is_empty() {
+                blockers = Some(val.to_string());
+                continue;
+            }
+        }
+        match cur_section {
+            "goal" if goal.is_none() => goal = Some(clean),
+            "next" if next_items.len() < 3 => next_items.push(clean),
+            "blockers" if blockers.is_none() => blockers = Some(clean),
+            _ if fallback_lines.len() < 3 => fallback_lines.push(clean),
+            _ => {}
+        }
+    }
+
+    let mut parts = Vec::new();
+    if let Some(g) = goal {
+        parts.push(format!("Goal: {g}"));
+    }
+    if !next_items.is_empty() {
+        parts.push(format!("Next: {}", next_items.join("; ")));
+    }
+    if let Some(b) = blockers {
+        if !b.eq_ignore_ascii_case("none") {
+            parts.push(format!("Blockers: {b}"));
+        }
+    }
+    if parts.is_empty() {
+        parts.push(fallback_lines.join(" | "));
+    }
+
+    let date_part = updated.map(|d| format!(", {d}")).unwrap_or_default();
+    Some(format!(
+        "ACTIVE({proj_name}{date_part}){stale_tag}: {}",
+        parts.join(" | ")
+    ))
+}
+
+/// Renders the memory-only portion of `SessionStart` (100% read-only, zero regex).
+pub fn build_memory_sections(
+    workspace_roots: &[PathBuf],
+    cfg: &Config,
+    format_override: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let format = format_override.unwrap_or(cfg.inject_format.as_str());
+    let compact = format != "markdown";
+
+    let mut sections = Vec::new();
+    let mut warnings = Vec::new();
+
+    let global_dir = global_memory_dir();
+    if let Some(global_idx) = read_clean(&global_dir.join("INDEX.md")) {
+        let g_trimmed = global_idx.trim();
+        if !g_trimmed.is_empty() {
+            if compact {
+                let rows = compress_index_md(g_trimmed);
+                sections.push(format!("G({}):\n{}", global_dir.display(), rows.join("\n")));
+            } else {
+                sections.push(format!(
+                    "### Global Memory Index ({})\n{g_trimmed}",
+                    global_dir.display()
+                ));
+            }
+            warnings.extend(quick_health_scan(
+                &global_dir,
+                g_trimmed,
+                "[global]",
+                cfg.stale_topic_days,
+            ));
+        }
+    }
+
+    let mut seen_mem_dirs: HashSet<String> = HashSet::new();
+    for root in workspace_roots {
+        let Some(mem_dir) = find_project_memory_dir(root, true) else {
+            continue;
+        };
+        let key = mem_dir.to_string_lossy().to_lowercase();
+        if !seen_mem_dirs.insert(key) {
+            continue;
+        }
+        let proj_name = mem_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "workspace".into());
+
+        if let Some(proj_idx) = read_clean(&mem_dir.join("INDEX.md")) {
+            let p_trimmed = proj_idx.trim();
+            if !p_trimmed.is_empty() {
+                if compact {
+                    let rows = compress_index_md(p_trimmed);
+                    sections.push(format!(
+                        "P:{proj_name}({}):\n{}",
+                        mem_dir.display(),
+                        rows.join("\n")
+                    ));
+                } else {
+                    sections.push(format!(
+                        "### Project Memory Index: {proj_name} ({})\n{p_trimmed}",
+                        mem_dir.display()
+                    ));
+                }
+                warnings.extend(quick_health_scan(
+                    &mem_dir,
+                    p_trimmed,
+                    &format!("[{proj_name}]"),
+                    cfg.stale_topic_days,
+                ));
+            }
+        }
+
+        if cfg.inject_active {
+            if let Some(active_raw) = read_clean(&mem_dir.join("ACTIVE.md")) {
+                let active_block = if compact {
+                    format_active_compact(&active_raw, &proj_name, cfg.stale_active_days)
+                } else {
+                    format_active_markdown(&active_raw, &proj_name, cfg.stale_active_days)
+                };
+                if let Some(block) = active_block {
+                    sections.push(block);
+                }
+            }
+        }
+
+        if let Some(local_idx) = read_clean(&mem_dir.join("local").join("INDEX.md")) {
+            let l_trimmed = local_idx.trim();
+            if !l_trimmed.is_empty() {
+                if compact {
+                    let rows = compress_index_md(l_trimmed);
+                    sections.push(format!("L:{proj_name}:\n{}", rows.join("\n")));
+                } else {
+                    sections.push(format!("### Private Local Memory ({proj_name})\n{l_trimmed}"));
+                }
+            }
+        }
+    }
+
+    (sections, warnings)
+}
