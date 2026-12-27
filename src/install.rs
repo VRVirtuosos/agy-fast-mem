@@ -7,7 +7,7 @@ use crate::outliners::{outline_file, sample_workspace_outline_savings};
 use crate::paths::{
     atomic_write_str, gemini_home, global_memory_dir, plugin_install_dir, rollback_dir, today_iso,
 };
-use crate::search::{run_batch_search, SearchQuery};
+use crate::search::{run_batch_search_with_stats, SearchQuery};
 use crate::stats::startup_savings_oneliner;
 use crate::templates;
 use serde_json::{json, Value};
@@ -687,7 +687,7 @@ pub fn cmd_bench(workspace: &Path) {
         SearchQuery { qtype: "memory".into(), pattern: "deploy".into(), path: None, file_type: None, case_sensitive: None, mode: None, enclosing: None, max_matches: Some(5), max_matches_per_file: None, include_archive: Some(false), scope: Some("all".into()), args: None },
     ];
     let t_bs = Instant::now();
-    let bs_res = run_batch_search(workspace, &queries, None);
+    let bs_res = run_batch_search_with_stats(workspace, &queries, None, false);
     let bs_ms = t_bs.elapsed().as_secs_f64() * 1000.0;
     println!("2. Cross-Domain In-Process batch_search (5 queries: code + LSL + glob + git + BM25 memory):");
     println!(

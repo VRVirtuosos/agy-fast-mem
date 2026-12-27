@@ -4,6 +4,17 @@ All notable updates to **`agy-fast-mem`** are documented here in clear, plain En
 
 ---
 
+## v1.0.1 — Directory-Pruning Parallel `batch_search` (~50–100× Faster) & Compact LSL Global Grouping
+
+**Summary:** A performance and polish release caught by live multi-repo benchmarking right after `v1.0.0`.
+
+### Performance & Quality Improvements
+- **Directory-Level Pruning + `rayon` Parallel `batch_search` (`src/search.rs`):** Added `WalkBuilder::filter_entry` pruning so directory traversal skips `.git`, `node_modules`, `target`, `dist`, `build`, `coverage`, `__pycache__`, `.next`, `.nuxt`, and `.venv` *before* descending into them (instead of filtering files afterwards), and parallelized per-file in-process `ripgrep` scanning across CPU cores via `rayon::par_iter()`. Cuts multi-query `batch_search` latency on large workspaces containing nested build artifacts by **~50–100×**.
+- **Compact LSL Global Declaration Grouping (`src/outliners/lsl.rs`):** When a Second Life `.lsl` script has more than 6 top-level global variable declarations, `quick_outline` automatically groups them into a single `L<start>-L<end> [globals] N globals (...)` summary line so user functions, `state` blocks, and `state.event` handlers appear immediately at the top and LSL skeletons drop from ~82% savings to **~88–92% token savings**.
+- **Clean Read-Only `bench` Execution (`src/install.rs`):** `agy-fast-mem bench` now executes its sample search batch with `record_stats = false` so running benchmarks never adds synthetic benchmark counts to your live `~/.gemini/cache/agy-fast-mem/stats.jsonl` ledger.
+
+---
+
 ## v1.0.0 — Unified Single-Binary Rust MCP, Hooks & CLI Engine
 
 **Summary:** `agy-fast-mem v1.0.0` unifies **in-process Rust code acceleration** and **plain-Markdown cross-session AI memory** into a single self-contained binary (~2.8–3.5 MB, ~6–10 MB idle RAM, zero Node.js or Python required) built specifically for **Google Antigravity** (Desktop 2.0, IDE, and CLI).

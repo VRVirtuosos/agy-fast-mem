@@ -399,6 +399,44 @@ pub fn outline_lsl(lines: &[&str], byte_len: usize) -> (Vec<Symbol>, Option<Stri
             slice_est_tokens(lines, symbols[rem.sym_idx].start_line, eof);
     }
 
+    // Compact dense global blocks (>6 globals) into 1 grouped range while keeping states, fns, and events explicit
+    let global_indices: Vec<usize> = symbols
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| if s.kind == "global" { Some(i) } else { None })
+        .collect();
+    if global_indices.len() > 6 {
+        let first_g = symbols[global_indices[0]].start_line;
+        let last_g = symbols[*global_indices.last().unwrap()].end_line;
+        let g_cnt = global_indices.len();
+        let sample_names: Vec<String> = global_indices
+            .iter()
+            .take(5)
+            .map(|&i| symbols[i].name.clone())
+            .collect();
+        let grouped = Symbol {
+            kind: "globals".into(),
+            name: format!("{g_cnt} globals ({}, ...)", sample_names.join(", ")),
+            signature: format!("// {g_cnt} global declarations: {}, ...", sample_names.join(", ")),
+            start_line: first_g,
+            end_line: last_g,
+            est_tokens: slice_est_tokens(lines, first_g, last_g),
+        };
+        let mut compacted = Vec::with_capacity(symbols.len() - g_cnt + 1);
+        let mut inserted = false;
+        for sym in symbols {
+            if sym.kind == "global" {
+                if !inserted {
+                    compacted.push(grouped.clone());
+                    inserted = true;
+                }
+            } else {
+                compacted.push(sym);
+            }
+        }
+        symbols = compacted;
+    }
+
     let joined = lines.join("\n");
     if let Some(bal_warn) = check_brace_balance("lsl", &joined) {
         warnings.push(bal_warn);

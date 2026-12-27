@@ -11,6 +11,7 @@ use grep_searcher::sinks::UTF8;
 use grep_searcher::SearcherBuilder;
 use ignore::overrides::OverrideBuilder;
 use ignore::WalkBuilder;
+use rayon::prelude::*;
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -162,6 +163,23 @@ fn is_noisy_artifact(path: &Path) -> bool {
     false
 }
 
+fn is_skipped_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | "coverage"
+            | "__pycache__"
+            | ".next"
+            | ".nuxt"
+            | ".venv"
+            | "venv"
+    )
+}
+
 fn build_walker(root: &Path, workspace: &Path) -> ignore::Walk {
     let mut wb = WalkBuilder::new(root);
     wb.hidden(false)
@@ -183,6 +201,16 @@ fn build_walker(root: &Path, workspace: &Path) -> ignore::Walk {
             wb.overrides(ov);
         }
     }
+    wb.filter_entry(|ent| {
+        if ent.depth() == 0 {
+            return true;
+        }
+        if ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            let nm = ent.file_name().to_string_lossy().to_lowercase();
+            return !is_skipped_dir_name(&nm);
+        }
+        true
+    });
     wb.build()
 }
 
@@ -240,7 +268,6 @@ fn run_grep_query(
     let want_enclosing = q.enclosing.unwrap_or(false) || q.qtype.eq_ignore_ascii_case("symbol");
     let ft_filter = q.file_type.as_deref().unwrap_or("");
 
-    let mut searcher = SearcherBuilder::new().line_number(true).build();
     let mut lines_out: Vec<String> = Vec::new();
     let mut file_counts: Vec<(String, usize)> = Vec::new();
     let mut total_hits = 0usize;
@@ -269,21 +296,31 @@ fn run_grep_query(
             .collect()
     };
 
-    for fp in files_to_scan {
-        let disp = rel_display(&fp, cwd);
-        let mut hits_in_file: Vec<(usize, String)> = Vec::new();
-        let _ = searcher.search_path(
-            &matcher,
-            &fp,
-            UTF8(|lnum, line| {
-                hits_in_file.push((lnum as usize, line.trim_end().to_string()));
-                Ok(true)
-            }),
-        );
+    // Parallel in-process ripgrep across all candidate files via rayon!
+    type FileHits = (PathBuf, String, Vec<(usize, String)>);
+    let mut per_file_hits: Vec<FileHits> = files_to_scan
+        .par_iter()
+        .filter_map(|fp| {
+            let mut searcher = SearcherBuilder::new().line_number(true).build();
+            let mut hits_in_file: Vec<(usize, String)> = Vec::new();
+            let _ = searcher.search_path(
+                &matcher,
+                fp,
+                UTF8(|lnum, line| {
+                    hits_in_file.push((lnum as usize, line.trim_end().to_string()));
+                    Ok(true)
+                }),
+            );
+            if hits_in_file.is_empty() {
+                None
+            } else {
+                Some((fp.clone(), rel_display(fp, cwd), hits_in_file))
+            }
+        })
+        .collect();
+    per_file_hits.sort_by(|a, b| a.1.cmp(&b.1));
 
-        if hits_in_file.is_empty() {
-            continue;
-        }
+    for (fp, disp, hits_in_file) in per_file_hits {
         total_hits += hits_in_file.len();
         file_counts.push((disp.clone(), hits_in_file.len()));
 
@@ -618,6 +655,15 @@ pub fn run_batch_search(
     queries: &[SearchQuery],
     max_bytes_override: Option<usize>,
 ) -> BatchSearchResult {
+    run_batch_search_with_stats(cwd, queries, max_bytes_override, true)
+}
+
+pub fn run_batch_search_with_stats(
+    cwd: &Path,
+    queries: &[SearchQuery],
+    max_bytes_override: Option<usize>,
+    record_stats: bool,
+) -> BatchSearchResult {
     let cfg = Config::load();
     let max_bytes = max_bytes_override
         .unwrap_or(cfg.max_output_bytes)
@@ -687,16 +733,18 @@ pub fn run_batch_search(
         cross_note
     );
 
-    record_event(&StatEvent {
-        ts: unix_now_secs(),
-        tool: "batch_search".into(),
-        calls: 1,
-        logical_ops: capped.len().max(1) as u64,
-        spilled_bytes: spilled_bytes as u64,
-        cross_domain_batches: cross_domain,
-        rg_spawns_avoided: rg_avoided,
-        ..Default::default()
-    });
+    if record_stats {
+        record_event(&StatEvent {
+            ts: unix_now_secs(),
+            tool: "batch_search".into(),
+            calls: 1,
+            logical_ops: capped.len().max(1) as u64,
+            spilled_bytes: spilled_bytes as u64,
+            cross_domain_batches: cross_domain,
+            rg_spawns_avoided: rg_avoided,
+            ..Default::default()
+        });
+    }
 
     BatchSearchResult {
         text: format!("{inline}{footer}"),
