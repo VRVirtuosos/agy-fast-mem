@@ -3,8 +3,11 @@
 mod config;
 mod hooks;
 mod memory;
+mod outliners;
 mod paths;
+mod search;
 mod secrets;
+mod slices;
 mod stats;
 
 use crate::config::Config;
@@ -193,12 +196,8 @@ fn main() {
                 }
             }
             let ws = resolve_ws(f.pos.first());
-            let report = stats::compute_unified_savings(
-                &ws,
-                2200,
-                4800,
-                stats::CodeSampleMetric::default(),
-            );
+            let code_sample = outliners::sample_workspace_outline_savings(&ws);
+            let report = stats::compute_unified_savings(&ws, 2200, 4800, code_sample);
             if f.json {
                 println!(
                     "{}",
