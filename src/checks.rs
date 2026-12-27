@@ -14,10 +14,11 @@ use std::time::{Duration, Instant};
 pub struct CheckCmd {
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(alias = "cmd")]
     pub command: String,
     #[serde(default)]
     pub cwd: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "timeout")]
     pub timeout_sec: Option<u64>,
 }
 

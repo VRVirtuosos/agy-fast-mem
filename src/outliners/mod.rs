@@ -238,7 +238,7 @@ pub fn run_outline_batch(
         enforce_inline_cap("quick_outline", &full_out, max_bytes, enable_spill);
     let returned_bytes = inline_text.len();
     let saved_bytes = raw_bytes.saturating_sub(returned_bytes);
-    let lsl_saved_bytes = lsl_raw.saturating_sub(lsl_out);
+    let lsl_saved_bytes = lsl_raw.saturating_sub(lsl_out).min(saved_bytes);
 
     let saved_pct = if raw_bytes == 0 {
         0.0

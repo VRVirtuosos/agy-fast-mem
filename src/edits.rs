@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditHunk {
+    #[serde(alias = "old", alias = "find")]
     pub target: String,
+    #[serde(alias = "new", alias = "replace")]
     pub replacement: String,
     #[serde(default)]
     pub start_line: Option<usize>,

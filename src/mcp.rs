@@ -25,7 +25,7 @@ pub fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "batch_search",
-            "description": "Batch 1-20 code/git/memory queries in 1 call via in-process ripgrep + BM25 memory. Types: text|regex|symbol|glob|fuzzy|related|git|memory. Supports fileType (lsl,slua,luau,js,ts,rs,py,sql,html,css,sh,ps1,md,json,yaml,toml,caddy,ini), enclosing, mode (content|files_with_matches|count).",
+            "description": "Batch 1-20 code/git/memory queries in 1 call via in-process ripgrep + BM25 memory. queries:[{type,pattern,fileType?,enclosing?,mode?,path?}]. Types: text|regex|symbol|glob|fuzzy|related|git|memory. fileType: lsl,slua,luau,js,ts,rs,py,sql,html,css,sh,ps1,md,json,yaml,toml,caddy,ini. mode: content|files_with_matches|count.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -70,7 +70,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "apply_edits",
-            "description": "Atomic multi-file create/hunks edits preserving CRLF/LF & BOM, drift auto-recovery, in-process memory secret guard, <1ms post-edit JSON/brace/LSL sanity check, compact diff, and optional inline verify command.",
+            "description": "Atomic multi-file edits preserving CRLF/LF & BOM, drift auto-recovery, memory secret guard, <1ms JSON/brace/LSL sanity check, compact diff, and optional verify. edits:[{path,create?:\"file text\",hunks?:[{target,replacement,startLine?,endLine?}]}].",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -88,7 +88,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "run_checks",
-            "description": "Run 1-12 independent build/lint/test commands concurrently with CI=1, zombie-free Windows timeouts, compact failure summary, and spill-capped output.",
+            "description": "Run 1-12 independent build/lint/test commands concurrently with CI=1, zombie-free Windows timeouts, compact failure summary, and spill-capped output. checks:[{name?,command,cwd?,timeoutSec?}].",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -104,7 +104,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "memory_ops",
-            "description": "Batch 1-10 warm memory actions (zero PowerShell): savings|stats, outline, read_section, context, search, lesson, handoff, archive, check, init. Keep single small memory reads on built-in read_file.",
+            "description": "Batch 1-10 warm memory actions (zero PowerShell). ops:[{action,file?,section?,query?,symptom?,cause?,fix?,status?,goal?,next?,blockers?,olderThan?,dryRun?,all?,reset?}]. Actions: savings|stats, outline, read_section, context, search, lesson, handoff, archive, check, init. Keep single small reads on built-in read_file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -613,7 +613,26 @@ pub fn run_mcp_server() {
     let mut writer = stdout.lock();
     let default_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-    while let Ok(Some((msg, framing))) = read_mcp_message(&mut reader) {
+    loop {
+        let (msg, framing) = match read_mcp_message(&mut reader) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => break,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {e}")
+                    }
+                });
+                if write_mcp_message(&mut writer, &err_resp, Framing::Ndjson).is_err() {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let id = msg.get("id").cloned();
 

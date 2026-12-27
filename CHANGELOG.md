@@ -4,6 +4,20 @@ All notable updates to **`agy-fast-mem`** are documented here in clear, plain En
 
 ---
 
+## v1.0.3 — Self-Documenting Tool Schemas, Ergonomic Field Aliases, MCP Parse Resilience & Consistent LSL Stats
+
+**Summary:** Quality-of-life and reliability improvements discovered during end-to-end live verification of every MCP tool, CLI command, and hook.
+
+### Improved
+- **Self-Documenting Compact MCP Tool Descriptions (`src/mcp.rs`):** Added concise inline item-key hints directly into the tool descriptions for `batch_search`, `apply_edits`, `run_checks`, and `memory_ops` (e.g., `edits:[{path,create?:"file text",hunks?:[{target,replacement,startLine?,endLine?}]}]` and `checks:[{name?,command,cwd?,timeoutSec?}]`) so AI agents get exact inner-object keys right on the very first call while keeping the total 6-tool schema footprint well under the `5,500 B` budget (~3,360 B / ~840 est. tokens).
+- **Ergonomic Serde Field Aliases (`src/edits.rs`, `src/checks.rs`):** Added forgiving deserialization aliases for common LLM key variants — `old` / `find` -> `target` and `new` / `replace` -> `replacement` in `apply_edits` hunks, plus `cmd` -> `command` and `timeout` -> `timeoutSec` in `run_checks` items.
+
+### Fixed
+- **Persistent MCP Server Parse-Error Resilience (`src/mcp.rs`):** If a stray malformed JSON line arrives on `stdin`, `run_mcp_server` now emits a standard JSON-RPC `-32700` parse error and continues serving subsequent requests instead of terminating the stdio server loop.
+- **Consistent LSL/SLua Stats Accounting (`src/outliners/mod.rs`):** Clamped `lsl_saved_bytes` to `<= saved_bytes` in `run_outline_batch` so mixed batches containing both a valid `.lsl` file and a missing/error file can never record `lsl_saved_bytes` higher than total batch `saved_bytes` in `stats.jsonl`.
+
+---
+
 ## v1.0.2 — Windows Live-Session Cutover Hardening (`--replace-legacy`)
 
 **Summary:** Fixes Windows OS Error 32 when running `agy-fast-mem install --replace-legacy` from *inside* an active Antigravity session whose running Node MCP process holds an open directory handle on the legacy `agy-fast` folder.

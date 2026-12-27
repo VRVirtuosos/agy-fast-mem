@@ -569,7 +569,7 @@ fn mcp_stdio_dual_framing_all_six_tools_edits_safety_and_stats() {
         .unwrap()
         .contains("binary file"));
 
-    // 6. run_checks concurrent execution
+    // 6. run_checks concurrent execution (including ergonomic `cmd` alias)
     writeln!(
         stdin,
         "{}",
@@ -583,7 +583,7 @@ fn mcp_stdio_dual_framing_all_six_tools_edits_safety_and_stats() {
                     "cwd": ws.to_string_lossy(),
                     "checks": [
                         { "name": "c1", "command": "echo one" },
-                        { "name": "c2", "command": "echo two" }
+                        { "name": "c2", "cmd": "echo two" }
                     ]
                 }
             }
@@ -597,6 +597,68 @@ fn mcp_stdio_dual_framing_all_six_tools_edits_safety_and_stats() {
         .as_str()
         .unwrap()
         .contains("Checks: 2/2 passed"));
+
+    // 6b. Malformed JSON line must return JSON-RPC -32700 and NOT kill the persistent MCP server
+    writeln!(stdin, "{{not valid json").unwrap();
+    stdin.flush().unwrap();
+    let parse_err = read_framed_mcp(&mut reader);
+    assert_eq!(parse_err["error"]["code"].as_i64(), Some(-32700));
+
+    // 6c. apply_edits ergonomic `old`/`new` aliases still work after malformed line
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 62,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_edits",
+                "arguments": {
+                    "cwd": ws.to_string_lossy(),
+                    "edits": [{
+                        "path": "sample.json",
+                        "hunks": [{ "old": "\"version\": 2,", "new": "\"version\": 3," }]
+                    }]
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let alias_res = read_framed_mcp(&mut reader);
+    assert_eq!(alias_res["result"]["isError"].as_bool(), Some(false));
+
+    // 6d. Mixed LSL + missing file quick_outline keeps lsl_saved_bytes <= saved_bytes
+    fs::write(
+        ws.join("big.lsl"),
+        format!(
+            "// @version 1.0.0\ndefault {{\n    state_entry() {{\n{}\n    }}\n}}\n",
+            "        llOwnerSay(\"line\");\n".repeat(40)
+        ),
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 63,
+            "method": "tools/call",
+            "params": {
+                "name": "quick_outline",
+                "arguments": {
+                    "cwd": ws.to_string_lossy(),
+                    "paths": ["big.lsl", "does_not_exist_12345.js"],
+                    "mode": "outline"
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let qo_mix = read_framed_mcp(&mut reader);
+    assert_eq!(qo_mix["result"]["isError"].as_bool(), Some(false));
 
     // 7. memory_ops batch: lesson + handoff + check + savings in 1 warm call
     writeln!(
@@ -639,6 +701,10 @@ fn mcp_stdio_dual_framing_all_six_tools_edits_safety_and_stats() {
     assert!(st_json["live_cumulative"]["total_calls"].as_u64().unwrap() >= 4);
     assert!(st_json["live_cumulative"]["cross_domain_batches"].as_u64().unwrap() >= 1);
     assert!(st_json["live_cumulative"]["tier2_reviews_avoided"].as_u64().unwrap() >= 4);
+    assert!(
+        st_json["live_cumulative"]["lsl_saved_bytes"].as_u64().unwrap()
+            <= st_json["live_cumulative"]["saved_bytes"].as_u64().unwrap()
+    );
 
     let (rsc, _, _) = run_bin(&sb, &["stats", "--reset"], None);
     assert_eq!(rsc, 0);
