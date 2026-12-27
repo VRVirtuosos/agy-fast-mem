@@ -1,7 +1,9 @@
-#![allow(dead_code)]
-
+mod checks;
 mod config;
+mod edits;
 mod hooks;
+mod install;
+mod mcp;
 mod memory;
 mod outliners;
 mod paths;
@@ -9,21 +11,34 @@ mod search;
 mod secrets;
 mod slices;
 mod stats;
+mod templates;
 
 use crate::config::Config;
-use crate::paths::{parse_duration_days, resolve_memory_file};
-use serde_json::json;
+use crate::mcp::{dispatch_tool_call, mcp_schema_byte_size};
+use crate::outliners::sample_workspace_outline_savings;
+use crate::paths::{parse_duration_days, plugin_install_dir, resolve_memory_file};
+use serde_json::{json, Value};
 use std::env;
 use std::path::PathBuf;
 use std::process;
 
 fn print_usage() {
     println!(
-        "agy-fast-mem v{} — Unified Rust code acceleration + local Markdown AI memory engine\n\n\
+        "agy-fast-mem v{} — Unified single-binary Rust code acceleration + local Markdown AI memory engine\n\n\
          Usage:\n  \
+           agy-fast-mem mcp                                     Start persistent MCP stdio server\n  \
+           agy-fast-mem hook      <session-start|secret-guard>  Run Antigravity lifecycle hook\n  \
+           agy-fast-mem install   [--replace-legacy] [--lazy] [--tools a,b] [--skip-doctor]\n  \
+           agy-fast-mem uninstall                               Remove plugin (preserves memories)\n  \
+           agy-fast-mem rollback                                Restore backed-up legacy plugins\n  \
+           agy-fast-mem doctor    [workspace]                   Full live hooks + MCP + schema diagnostics\n  \
+           agy-fast-mem bench     [workspace]                   Read-only live latency & token benchmark\n  \
+           agy-fast-mem stats     [workspace] [--json] [--reset]  Unified token-savings & live ledger\n  \
+           agy-fast-mem savings   [workspace] [--json]          Alias for `stats`\n  \
+           agy-fast-mem swarm-brief                             Print 1-line Swarm worker CLI brief\n  \
+           agy-fast-mem --cli     <search|outline|slice|edit|check|memory> '<json-args>' [cwd]\n\n\
+         Memory CLI (100% agy-mem v1.1 compatible):\n  \
            agy-fast-mem init      [workspace]\n  \
-           agy-fast-mem stats     [workspace] [--json] [--reset]\n  \
-           agy-fast-mem savings   [workspace] [--json]\n  \
            agy-fast-mem outline   <file> [workspace] [--json]\n  \
            agy-fast-mem read      <file> --section \"<heading>\" [workspace] [--json]\n  \
            agy-fast-mem search    \"<query>\" [workspace] [--scope all|project|global] [--limit 8] [--include-archive] [--json]\n  \
@@ -33,7 +48,6 @@ fn print_usage() {
            agy-fast-mem archive   <file|--all> [workspace] [--older-than 90d] [--dry-run]\n  \
            agy-fast-mem check     [workspace] [--json]\n  \
            agy-fast-mem status    [workspace] [--json]\n  \
-           agy-fast-mem hook      <session-start|secret-guard>\n  \
            agy-fast-mem --version",
         env!("CARGO_PKG_VERSION")
     );
@@ -43,6 +57,10 @@ struct ParsedArgs {
     pos: Vec<String>,
     json: bool,
     reset: bool,
+    replace_legacy: bool,
+    skip_doctor: bool,
+    lazy_all: bool,
+    tools: Option<Vec<String>>,
     include_archive: bool,
     dry_run: bool,
     all: bool,
@@ -62,6 +80,10 @@ fn parse_flags(args: &[String], default_limit: usize) -> ParsedArgs {
         pos: Vec::new(),
         json: false,
         reset: false,
+        replace_legacy: false,
+        skip_doctor: false,
+        lazy_all: false,
+        tools: None,
         include_archive: false,
         dry_run: false,
         all: false,
@@ -80,9 +102,23 @@ fn parse_flags(args: &[String], default_limit: usize) -> ParsedArgs {
         match args[i].as_str() {
             "--json" => out.json = true,
             "--reset" | "--reset-stats" => out.reset = true,
+            "--replace-legacy" | "--replace-node" => out.replace_legacy = true,
+            "--skip-doctor" => out.skip_doctor = true,
+            "--lazy" => out.lazy_all = true,
             "--include-archive" => out.include_archive = true,
             "--dry-run" => out.dry_run = true,
             "--all" => out.all = true,
+            "--tools" => {
+                if let Some(val) = args.get(i + 1) {
+                    let list: Vec<String> = val
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    out.tools = Some(list);
+                    i += 1;
+                }
+            }
             "--scope" => {
                 if let Some(val) = args.get(i + 1) {
                     out.scope = val.to_lowercase();
@@ -155,6 +191,39 @@ fn resolve_ws(arg: Option<&String>) -> PathBuf {
     }
 }
 
+fn handle_cli_bridge(args: &[String]) {
+    let Some(sub) = args.first().map(|s| s.to_lowercase()) else {
+        eprintln!("Usage: agy-fast-mem --cli <search|outline|slice|edit|check|memory> '<json-args>' [cwd]");
+        process::exit(1);
+    };
+    let tool_name = match sub.as_str() {
+        "search" | "batch_search" => "batch_search",
+        "outline" | "quick_outline" => "quick_outline",
+        "slice" | "read_slices" => "read_slices",
+        "edit" | "apply_edits" => "apply_edits",
+        "check" | "run_checks" => "run_checks",
+        "memory" | "memory_ops" => "memory_ops",
+        other => {
+            eprintln!("Unknown --cli tool `{other}` (expected search|outline|slice|edit|check|memory)");
+            process::exit(1);
+        }
+    };
+    let raw_json = args.get(1).map(String::as_str).unwrap_or("{}");
+    let parsed: Value = match serde_json::from_str(raw_json) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ERROR: invalid JSON arguments: {e}");
+            process::exit(1);
+        }
+    };
+    let default_cwd = resolve_ws(args.get(2));
+    let (ok, text) = dispatch_tool_call(tool_name, &parsed, &default_cwd);
+    println!("{text}");
+    if !ok {
+        process::exit(1);
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -165,11 +234,60 @@ fn main() {
     match args[0].as_str() {
         "-v" | "--version" | "version" => println!("agy-fast-mem {}", env!("CARGO_PKG_VERSION")),
         "-h" | "--help" | "help" => print_usage(),
+        "mcp" => mcp::run_mcp_server(),
+        "--cli" | "cli" => handle_cli_bridge(&args[1..]),
         "hook" => match args.get(1).map(String::as_str) {
             Some("session-start") => hooks::handle_session_start(),
             Some("secret-guard") => hooks::handle_secret_guard(),
             _ => print!("{{}}"),
         },
+        "install" => {
+            let f = parse_flags(&args[1..], 8);
+            if let Err(e) = install::cmd_install(
+                f.replace_legacy,
+                f.skip_doctor,
+                f.lazy_all,
+                f.tools.as_deref(),
+            ) {
+                eprintln!("ERROR: {e}");
+                process::exit(1);
+            }
+        }
+        "uninstall" => {
+            if let Err(e) = install::cmd_uninstall() {
+                eprintln!("ERROR: {e}");
+                process::exit(1);
+            }
+        }
+        "rollback" => {
+            if let Err(e) = install::cmd_rollback() {
+                eprintln!("ERROR: {e}");
+                process::exit(1);
+            }
+        }
+        "doctor" => {
+            let f = parse_flags(&args[1..], 8);
+            let ws = resolve_ws(f.pos.first());
+            if !install::cmd_doctor(&ws) {
+                process::exit(1);
+            }
+        }
+        "bench" => {
+            let f = parse_flags(&args[1..], 8);
+            let ws = resolve_ws(f.pos.first());
+            install::cmd_bench(&ws);
+        }
+        "swarm-brief" => {
+            let bin = plugin_install_dir().join("bin").join(if cfg!(windows) {
+                "agy-fast-mem.exe"
+            } else {
+                "agy-fast-mem"
+            });
+            println!(
+                "Use `\"{}\" --cli <search|outline|slice|edit|check|memory> '<json>'` for fast (~5ms) batched code/LSL/memory operations; single small reads -> read_file.",
+                bin.display()
+            );
+        }
         "init" => {
             let f = parse_flags(&args[1..], 8);
             let ws = resolve_ws(f.pos.first());
@@ -196,8 +314,13 @@ fn main() {
                 }
             }
             let ws = resolve_ws(f.pos.first());
-            let code_sample = outliners::sample_workspace_outline_savings(&ws);
-            let report = stats::compute_unified_savings(&ws, 2200, 4800, code_sample);
+            let code_sample = sample_workspace_outline_savings(&ws);
+            let report = stats::compute_unified_savings(
+                &ws,
+                templates::RULES_AGENTS_MD.chars().count(),
+                mcp_schema_byte_size(),
+                code_sample,
+            );
             if f.json {
                 println!(
                     "{}",
@@ -214,8 +337,45 @@ fn main() {
                 process::exit(1);
             };
             let ws = resolve_ws(f.pos.get(1));
+            // Supports both memory files (short name) AND any code/LSL/SLua file!
+            let direct_path = {
+                let p = PathBuf::from(file_arg);
+                if p.is_absolute() { p } else { ws.join(p) }
+            };
+            if direct_path.is_file() && !file_arg.to_lowercase().ends_with(".md") {
+                match outliners::outline_file(&direct_path, file_arg) {
+                    Ok(fo) => {
+                        if f.json {
+                            println!("{}", serde_json::to_string_pretty(&fo).unwrap_or_default());
+                        } else {
+                            print!("{}", outliners::format_outline(&fo, "skeleton"));
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("ERROR: {e}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
             let Some(mf) = resolve_memory_file(file_arg, &ws) else {
-                eprintln!("ERROR: Memory file not found: {file_arg}");
+                if direct_path.is_file() {
+                    match outliners::outline_file(&direct_path, file_arg) {
+                        Ok(fo) => {
+                            if f.json {
+                                println!("{}", serde_json::to_string_pretty(&fo).unwrap_or_default());
+                            } else {
+                                print!("{}", outliners::format_outline(&fo, "outline"));
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            eprintln!("ERROR: {e}");
+                            process::exit(1);
+                        }
+                    }
+                }
+                eprintln!("ERROR: File not found: {file_arg}");
                 process::exit(1);
             };
             match memory::outline_file(&mf) {
@@ -357,7 +517,9 @@ fn main() {
         "lesson" => {
             let f = parse_flags(&args[1..], 8);
             if f.pos.len() < 3 {
-                eprintln!("Usage: agy-fast-mem lesson \"<symptom>\" \"<root cause>\" \"<fix>\" [workspace]");
+                eprintln!(
+                    "Usage: agy-fast-mem lesson \"<symptom>\" \"<root cause>\" \"<fix>\" [workspace]"
+                );
                 process::exit(1);
             }
             let ws = resolve_ws(f.pos.get(3));

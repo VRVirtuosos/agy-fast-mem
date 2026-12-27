@@ -188,11 +188,6 @@ pub fn format_outline(fo: &FileOutline, mode: &str) -> String {
 
 pub struct OutlineBatchResult {
     pub text: String,
-    pub files_ok: usize,
-    pub raw_bytes: usize,
-    pub returned_bytes: usize,
-    pub lsl_saved_bytes: usize,
-    pub spilled_bytes: usize,
 }
 
 pub fn run_outline_batch(
@@ -270,14 +265,7 @@ pub fn run_outline_batch(
         ..Default::default()
     });
 
-    OutlineBatchResult {
-        text,
-        files_ok,
-        raw_bytes,
-        returned_bytes,
-        lsl_saved_bytes,
-        spilled_bytes,
-    }
+    OutlineBatchResult { text }
 }
 
 /// Comment- and string-aware `{ } / ( ) / [ ]` balance checker for `.lsl`, `.js`, `.ts`, `.rs`, `.go`, `.c`, `.cpp`.

@@ -57,10 +57,6 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 
 pub struct ReadSlicesResult {
     pub text: String,
-    pub raw_bytes: usize,
-    pub returned_bytes: usize,
-    pub lsl_saved_bytes: usize,
-    pub spilled_bytes: usize,
 }
 
 pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
@@ -272,9 +268,5 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
 
     ReadSlicesResult {
         text: format!("{inline}{footer}"),
-        raw_bytes,
-        returned_bytes,
-        lsl_saved_bytes,
-        spilled_bytes,
     }
 }

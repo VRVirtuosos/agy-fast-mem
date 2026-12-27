@@ -1,0 +1,322 @@
+use crate::config::Config;
+use crate::paths::{enforce_inline_cap, unix_now_secs};
+use crate::stats::{record_event, StatEvent};
+use serde::Deserialize;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckCmd {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckOutcome {
+    pub name: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub elapsed_ms: u128,
+    pub compact_output: String,
+    pub full_output: String,
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+fn compact_lines(text: &str, passed: bool) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return "(no output)".into();
+    }
+    let take_n = if passed { 6 } else { 24 };
+    if lines.len() <= take_n {
+        return lines.join("\n");
+    }
+    if passed {
+        lines[lines.len() - take_n..].join("\n")
+    } else {
+        let head = lines[..6.min(lines.len())].join("\n");
+        let tail = lines[lines.len().saturating_sub(18)..].join("\n");
+        format!("{head}\n... ({} middle lines omitted) ...\n{tail}", lines.len() - 24)
+    }
+}
+
+pub fn run_single_check(cmd_spec: &CheckCmd, default_cwd: &Path) -> CheckOutcome {
+    let label = cmd_spec
+        .name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| cmd_spec.command.chars().take(40).collect());
+    let work_dir = match cmd_spec.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) => {
+            let p = PathBuf::from(sub);
+            if p.is_absolute() {
+                p
+            } else {
+                default_cwd.join(p)
+            }
+        }
+        None => default_cwd.to_path_buf(),
+    };
+    let timeout = Duration::from_secs(cmd_spec.timeout_sec.unwrap_or(45).clamp(2, 180));
+    let t0 = Instant::now();
+
+    let mut proc_cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/c", &cmd_spec.command]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", &cmd_spec.command]);
+        c
+    };
+    proc_cmd
+        .current_dir(&work_dir)
+        .env("CI", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match proc_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return CheckOutcome {
+                name: label,
+                passed: false,
+                exit_code: -1,
+                timed_out: false,
+                elapsed_ms: t0.elapsed().as_millis(),
+                compact_output: format!("Failed to spawn: {e}"),
+                full_output: format!("Failed to spawn: {e}"),
+            };
+        }
+    };
+
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let t_out = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let t_err = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let mut timed_out = false;
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if t0.elapsed() >= timeout {
+                    timed_out = true;
+                    kill_process_tree(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let elapsed_ms = t0.elapsed().as_millis();
+    let stdout = t_out.join().unwrap_or_default();
+    let stderr = t_err.join().unwrap_or_default();
+    let mut combined = String::new();
+    if !stdout.trim().is_empty() {
+        combined.push_str(stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stderr.trim_end());
+    }
+    if timed_out {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&format!(
+            "[TIMED OUT after {}s — process tree terminated]",
+            timeout.as_secs()
+        ));
+    }
+
+    let exit_code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
+    let passed = !timed_out && exit_code == 0;
+    let compact_output = compact_lines(&combined, passed);
+
+    CheckOutcome {
+        name: label,
+        passed,
+        exit_code,
+        timed_out,
+        elapsed_ms,
+        compact_output,
+        full_output: combined,
+    }
+}
+
+pub struct RunChecksBatchResult {
+    pub all_passed: bool,
+    pub text: String,
+}
+
+pub fn run_checks_batch(
+    cwd: &Path,
+    checks: &[CheckCmd],
+    concurrency: usize,
+    compact_mode: bool,
+    max_bytes_override: Option<usize>,
+) -> RunChecksBatchResult {
+    let cfg = Config::load();
+    let max_bytes = max_bytes_override
+        .unwrap_or(cfg.max_output_bytes)
+        .clamp(1500, 32_000);
+    let capped: Vec<CheckCmd> = checks.iter().take(12).cloned().collect();
+    if capped.is_empty() {
+        return RunChecksBatchResult {
+            all_passed: false,
+            text: "ERROR: `checks` array cannot be empty.".into(),
+        };
+    }
+
+    let workers = concurrency.clamp(1, 8).min(capped.len());
+    let wall_t0 = Instant::now();
+
+    let next_idx = Arc::new(Mutex::new(0usize));
+    let results: Arc<Mutex<Vec<Option<CheckOutcome>>>> =
+        Arc::new(Mutex::new(vec![None; capped.len()]));
+    let tasks = Arc::new(capped);
+    let base_cwd = cwd.to_path_buf();
+
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let idx_ref = Arc::clone(&next_idx);
+        let res_ref = Arc::clone(&results);
+        let tasks_ref = Arc::clone(&tasks);
+        let cwd_clone = base_cwd.clone();
+        handles.push(thread::spawn(move || loop {
+            let i = {
+                let mut g = idx_ref.lock().unwrap();
+                let cur = *g;
+                if cur >= tasks_ref.len() {
+                    break;
+                }
+                *g += 1;
+                cur
+            };
+            let outcome = run_single_check(&tasks_ref[i], &cwd_clone);
+            res_ref.lock().unwrap()[i] = Some(outcome);
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let wall_ms = wall_t0.elapsed().as_millis();
+    let outcomes: Vec<CheckOutcome> = results
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o.clone())
+        .collect();
+
+    let sum_ms: u128 = outcomes.iter().map(|o| o.elapsed_ms).sum();
+    let parallel_saved_ms = sum_ms.saturating_sub(wall_ms) as u64;
+    let passed_count = outcomes.iter().filter(|o| o.passed).count();
+    let all_passed = passed_count == outcomes.len();
+
+    let mut full_out = format!(
+        "Checks: {passed_count}/{} passed (wall {} ms, sum {} ms)\n\n",
+        outcomes.len(),
+        wall_ms,
+        sum_ms
+    );
+    for o in &outcomes {
+        let st = if o.passed {
+            "PASS"
+        } else if o.timed_out {
+            "TIMEOUT"
+        } else {
+            "FAIL"
+        };
+        full_out.push_str(&format!(
+            "=== [{}] {} (exit {}, {} ms) ===\n",
+            st, o.name, o.exit_code, o.elapsed_ms
+        ));
+        let body = if compact_mode {
+            &o.compact_output
+        } else {
+            &o.full_output
+        };
+        full_out.push_str(body);
+        full_out.push_str("\n\n");
+    }
+
+    let (inline, spilled_bytes) =
+        enforce_inline_cap("run_checks", &full_out, max_bytes, cfg.enable_spill);
+
+    let reviews_saved = outcomes.len().saturating_sub(1);
+    let footer = format!(
+        "[Stats: {} check(s) in 1 call | {} cloud check(s) avoided | {} ms parallel overlap saved]",
+        outcomes.len(),
+        reviews_saved,
+        parallel_saved_ms
+    );
+
+    record_event(&StatEvent {
+        ts: unix_now_secs(),
+        tool: "run_checks".into(),
+        calls: 1,
+        logical_ops: outcomes.len() as u64,
+        spilled_bytes: spilled_bytes as u64,
+        parallel_ms_saved: parallel_saved_ms,
+        ..Default::default()
+    });
+
+    RunChecksBatchResult {
+        all_passed,
+        text: format!("{inline}{footer}"),
+    }
+}

@@ -611,7 +611,6 @@ fn run_memory_query(q: &SearchQuery, cwd: &Path) -> String {
 
 pub struct BatchSearchResult {
     pub text: String,
-    pub spilled_bytes: usize,
 }
 
 pub fn run_batch_search(
@@ -701,6 +700,5 @@ pub fn run_batch_search(
 
     BatchSearchResult {
         text: format!("{inline}{footer}"),
-        spilled_bytes,
     }
 }
