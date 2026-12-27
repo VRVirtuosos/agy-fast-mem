@@ -45,7 +45,31 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn move_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
+fn remove_dir_best_effort(dir: &Path) -> bool {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                let _ = remove_dir_best_effort(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    fs::remove_dir(dir).is_ok()
+}
+
+/// Moves `src` into `dst` safely. On Windows, if a running MCP process holds an open CWD handle
+/// on `src`, backs up all files to `dst` and strips `src`'s manifests/files so it is deactivated cleanly.
+fn move_dir_safe(src: &Path, dst: &Path) -> Result<bool, String> {
+    let src_has_manifest = src.join("plugin.json").is_file()
+        || src.join("hooks.json").is_file()
+        || src.join("mcp_config.json").is_file();
+    if !src_has_manifest && dst.join("plugin.json").is_file() {
+        // Already backed up on a previous run; just try removing empty shell dir
+        return Ok(remove_dir_best_effort(src));
+    }
+
     if dst.exists() {
         fs::remove_dir_all(dst)
             .map_err(|e| format!("Failed clearing old backup {}: {e}", dst.display()))?;
@@ -55,10 +79,20 @@ fn move_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
             .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
     }
     if fs::rename(src, dst).is_ok() {
-        return Ok(());
+        return Ok(true);
     }
     copy_dir_recursive(src, dst)?;
-    fs::remove_dir_all(src).map_err(|e| format!("Failed removing {}: {e}", src.display()))
+    if fs::remove_dir_all(src).is_ok() {
+        return Ok(true);
+    }
+    let removed_all = remove_dir_best_effort(src);
+    if src.join("plugin.json").exists() || src.join("hooks.json").exists() {
+        return Err(format!(
+            "Could not deactivate locked legacy plugin at {}",
+            src.display()
+        ));
+    }
+    Ok(removed_all)
 }
 
 /// Windows lock-safe binary copy: renames any locked live `.exe` to `.old` before copying.
@@ -132,15 +166,27 @@ pub fn cmd_install(
     let rb_dir = rollback_dir();
     for sibling in ["agy-fast", "agy-mem", "antigravity-memory-layer", "local-memory"] {
         let sib_dir = plugins_root.join(sibling);
+        let is_active_plugin = sib_dir.join("plugin.json").is_file()
+            || sib_dir.join("hooks.json").is_file()
+            || sib_dir.join("mcp_config.json").is_file();
         if sib_dir.exists() {
             if replace_legacy {
                 let backup_dst = rb_dir.join(sibling);
-                move_dir_safe(&sib_dir, &backup_dst)?;
-                println!(
-                    "Backed up legacy plugin `{sibling}` -> {} (restore anytime via `agy-fast-mem rollback`)",
-                    backup_dst.display()
-                );
-            } else {
+                let fully_removed = move_dir_safe(&sib_dir, &backup_dst)?;
+                if is_active_plugin {
+                    if fully_removed {
+                        println!(
+                            "Backed up legacy plugin `{sibling}` -> {} (restore anytime via `agy-fast-mem rollback`)",
+                            backup_dst.display()
+                        );
+                    } else {
+                        println!(
+                            "Backed up & deactivated legacy plugin `{sibling}` -> {} (empty folder handle held by current session will clear after reload)",
+                            backup_dst.display()
+                        );
+                    }
+                }
+            } else if is_active_plugin {
                 println!(
                     "WARNING: Sibling plugin `{sibling}` detected at {}. Re-run with `--replace-legacy` to back it up and prevent duplicate hooks/rules.",
                     sib_dir.display()
@@ -242,7 +288,7 @@ pub fn cmd_rollback() -> Result<(), String> {
         }
         let name = ent.file_name();
         let dst = plugins_root.join(&name);
-        move_dir_safe(&src, &dst)?;
+        let _ = move_dir_safe(&src, &dst)?;
         println!("Restored legacy plugin -> {}", dst.display());
         restored += 1;
     }
@@ -454,7 +500,11 @@ pub fn cmd_doctor(workspace: &Path) -> bool {
     let plugins_root = gemini_home().join("config").join("plugins");
     let mut conflicts = Vec::new();
     for sib in ["agy-fast", "agy-mem", "antigravity-memory-layer", "local-memory"] {
-        if plugins_root.join(sib).exists() {
+        let sib_dir = plugins_root.join(sib);
+        if sib_dir.join("plugin.json").is_file()
+            || sib_dir.join("hooks.json").is_file()
+            || sib_dir.join("mcp_config.json").is_file()
+        {
             conflicts.push(sib);
         }
     }

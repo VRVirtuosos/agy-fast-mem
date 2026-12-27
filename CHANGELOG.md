@@ -4,6 +4,15 @@ All notable updates to **`agy-fast-mem`** are documented here in clear, plain En
 
 ---
 
+## v1.0.2 — Windows Live-Session Cutover Hardening (`--replace-legacy`)
+
+**Summary:** Fixes Windows OS Error 32 when running `agy-fast-mem install --replace-legacy` from *inside* an active Antigravity session whose running Node MCP process holds an open directory handle on the legacy `agy-fast` folder.
+
+### Fixed
+- **Live-Session Legacy Plugin Cutover (`src/install.rs`):** When Windows holds a CWD lock on an old plugin directory during `--replace-legacy`, `move_dir_safe` now preserves the full rollback backup in `~/.gemini/cache/agy-fast-mem/rollback/`, removes all manifests (`plugin.json`, `hooks.json`, `mcp_config.json`, `rules/`) and files so the legacy plugin is 100% deactivated immediately, avoids overwriting an existing rollback backup on retries, and updates `doctor` to inspect active manifests rather than empty CWD-locked folder shells.
+
+---
+
 ## v1.0.1 — Directory-Pruning Parallel `batch_search` (~50–100× Faster) & Compact LSL Global Grouping
 
 **Summary:** A performance and polish release caught by live multi-repo benchmarking right after `v1.0.0`.
