@@ -34,6 +34,7 @@ fn print_usage() {
            agy-fast-mem uninstall                               Remove plugin (preserves memories)\n  \
            agy-fast-mem rollback                                Restore backed-up legacy plugins\n  \
            agy-fast-mem undo-last [--list] [--dry-run] [--force] Undo most recent apply_edits batch\n  \
+           agy-fast-mem clean-cache [--dry-run]                 Clean old spill/undo/`.old` cache files\n  \
            agy-fast-mem scan-secrets [path] [--staged] [--exclude-tests] [--json]\n  \
            agy-fast-mem reindex   [workspace] [--apply]         Sync INDEX.md dates & orphan topic files\n  \
            agy-fast-mem doctor    [workspace]                   Full live hooks + MCP + schema diagnostics\n  \
@@ -302,6 +303,16 @@ fn main() {
             let f = parse_flags(&args[1..], 8);
             match edits::cmd_undo_last(f.list_only, f.dry_run, f.force) {
                 Ok(msg) => print!("{msg}"),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "clean-cache" => {
+            let f = parse_flags(&args[1..], 8);
+            match install::cmd_clean_cache(f.dry_run) {
+                Ok(msg) => println!("{msg}"),
                 Err(e) => {
                     eprintln!("ERROR: {e}");
                     process::exit(1);

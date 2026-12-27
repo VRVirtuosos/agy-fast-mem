@@ -21,7 +21,7 @@
 | **`SessionStart` Hook** *(every chat & subagent)* | Workspace snapshot only (~100–160 ms Node spawn; requires a 2nd hook if using a memory plugin) | **1 parallel Rust spawn** running workspace snapshot (`<= 700 chars`) + compact Global & Project memory recall simultaneously *(**~49–57 ms P50** on Windows)* | **1 spawn instead of 2** (~3× faster than dual plugins) while loading both git/stack state **and** cross-session memory |
 | **Always-On Prompt Budget** *(rules + eager MCP schemas)* | ~3,243–4,856 est. tokens when paired with a separate memory plugin | **~1,378 est. tokens total** (~542 rules + **3,341 B / ~836 tok** self-documenting 6-tool schemas + **0-tok** bundled on-demand skill) | Saves **~1,865–3,478 tokens per turn/session (−57.5% to −71.6%)** even *after* adding full memory tooling |
 | **Cross-Session AI Memory** | Not included *(requires a separate plugin & shell calls)* | **Built-in Global + Project Markdown memory**, compact wire recall (**−88.0%** vs. full dump), warm **`memory_ops`** MCP tool (1–10 batched ops, **0 PowerShell spawns**), and `PreToolUse` `RegexSet` secret guard | Eliminates repeated re-explaining across chats & `/compact` resets while keeping single small reads on Tier-1 built-in `read_file` (6.7 ms) |
-| **Language & Infra Outliners** | General code languages (JS/TS/Py/Go/Rust/etc.) | **18+ formats**, adding **first-class Second Life LSL** (Mono 64 KiB cap, `state.event`, compact global grouping -> **−88% to −93% tokens**) & **SLua/Luau**, **Express/Fastify REST routes**, `$$`-safe **SQL DDL/RLS**, **HTML landmarks**, **Caddyfile**, **systemd/INI**, **Docker/Make** | **−94.7%** avg tokens on multi-stack codebases & **−88.3% to −93.4%** on LSL/SLua scripts |
+| **Language & Infra Outliners** | General code languages (JS/TS/Py/Go/Rust/etc.) | **24+ formats**, adding **first-class Second Life LSL** (Mono 64 KiB cap, multi-line strings/headers, `state.event`, compact global grouping -> **−88% to −93% tokens**) & **SLua/Luau**, **C# / Java / Kotlin / PHP / Ruby / Protobuf**, **Express/Fastify REST routes**, `$$`-safe **SQL DDL/RLS**, **HTML landmarks**, **Caddyfile**, **systemd/INI**, **Docker/Make** | **−94.7%** avg tokens on multi-stack codebases & **−88.3% to −93.4%** on LSL/SLua scripts |
 | **Post-Edit Safety (`apply_edits`)** | Atomic edits + optional `verify` command | Adds **`<1 ms` built-in structural sanity checks** (JSON syntax, comment/string-aware brace balance on LSL/JS/TS/Rust/Go/C/C++, memory line-cap/`Links:` validation), UTF-8 BOM + CRLF preservation, NUL-byte binary refusal, `../` & symlink boundary guard, and in-process secret blocking | Catches broken JSON, missing braces, BOM/CRLF corruption, and secret leaks **immediately without a shell round-trip** |
 | **Windows Reliability** | Standard Node process handling; manual overwrite issues if binary/folder locked | **Zombie-free `taskkill /F /T /PID`** timeout cleanup in `run_checks`, **lock-safe live `.exe` → `.exe.old` self-upgrades**, non-destructive `--replace-legacy` backups + **2-second `rollback`**, and persistent MCP **`-32700` parse-error recovery** | Zero orphaned processes, zero OS Error 32 upgrade failures, and instant safe rollback |
 | **Telemetry & Benchmarking** | Static benchmark docs | **Live cumulative ledger** (`~/.gemini/cache/agy-fast-mem/stats.jsonl`) via `agy-fast-mem stats` + **live read-only `agy-fast-mem bench`** on your own workspace | Real measured tokens saved (with dedicated **LSL/SLua** counter), Tier-2 cloud checks avoided, `rg`/PowerShell spawns avoided, and secrets blocked |
@@ -106,11 +106,11 @@ agy-fast-mem uninstall  # Removes only the plugin folder (all Markdown memories 
 
 ---
 
-## First-Class Language & Infra Outliners (18+ Formats)
+## First-Class Language & Infra Outliners (24+ Formats)
 
-- **Second Life LSL (`.lsl`):** Character-level comment/string/brace state machine supporting K&R and Allman braces. Extracts `// @version`, globals, user functions, `default` and named `state <name>` blocks, and state-scoped events (`default.state_entry`, `default.http_response`, `locked.timer`), plus a **Mono-hygiene header** showing script size in KB (vs. 64 KiB Mono cap) and duplicate-handler or unbalanced-brace warnings.
-- **Second Life SLua / Luau / Lua (`.slua`, `.luau`, `.lua`):** Extracts `type`/`export type`, `local function`/`function M:bar`, and `LLEvents:on(...)` / `LLTimers:every/once(...)` callbacks.
-- **Web, Backend & SQL:** TypeScript & JavaScript (**including Express/Fastify/REST `router.get/post/put/patch/delete/use` endpoint maps**), SQL (`CREATE/ALTER TABLE`, `INDEX`, `VIEW`, `FUNCTION` with `$$` blocks, `TRIGGER`, PostgreSQL RLS `POLICY`), HTML/Vue/Svelte landmarks (`<section id>`, `<div data-tab>`, `<template>`, `<style>`, `<script>`), CSS/SCSS.
+- **Second Life LSL (`.lsl`):** Character-level comment/multi-line-string/brace state machine supporting K&R, Allman, and multi-line function/event headers. Extracts `// @version`, globals, user functions, `default` and named `state <name>` blocks, and state-scoped events (`default.state_entry`, `default.http_response`, `locked.timer`), plus a **Mono-hygiene header** showing script size in KB (vs. 64 KiB Mono cap) and duplicate-handler or unbalanced-brace warnings.
+- **Second Life SLua / Luau / Lua (`.slua`, `.luau`, `.lua`):** Long-string (`[[ ... ]]`), `elseif`, and single-line Luau `if ... then ... else` aware parser extracting `type`/`export type`, `local function`/`function M:bar`, and `LLEvents:on(...)` / `LLTimers:every/once(...)` callbacks.
+- **Web, Backend, Mobile & SQL:** TypeScript & JavaScript (**including Express/Fastify/REST `router.get/post/put/patch/delete/use` endpoint maps**), **C#**, **Java**, **Kotlin**, **PHP**, **Ruby** (postfix-`if`-safe), **Protobuf (`.proto`)**, SQL (`CREATE/ALTER TABLE`, `INDEX`, `VIEW`, `FUNCTION` with `$$` blocks, `TRIGGER`, PostgreSQL RLS `POLICY`), HTML/Vue/Svelte landmarks (`<section id>`, `<div data-tab>`, `<template>`, `<style>`, `<script>`), CSS/SCSS.
 - **Systems, Scripting & Ops/Infra:** Rust, Go, C/C++, Python, Shell/Bash, PowerShell, fenced-code-block-safe Markdown, JSON, YAML, TOML, Dockerfile, Makefile, **Caddyfile** site/handle blocks, and systemd `.service`/`.ini`/`.cfg`/`.conf` sections.
 
 ---
@@ -135,6 +135,7 @@ Run `agy-fast-mem bench .` anytime for a read-only live latency & token benchmar
 agy-fast-mem doctor .             # Live cmd /c hooks + MCP stdio + agy validate --strict + savings
 agy-fast-mem update [--check]     # Pure-Rust SHA-256 verified self-updater (preserves MCP prefs)
 agy-fast-mem undo-last [--list]   # Tamper-checked restore of most recent apply_edits batch
+agy-fast-mem clean-cache [--dry-run] # Prune spill/undo/.old cache files (preserves memories & stats)
 agy-fast-mem scan-secrets . [--staged] [--exclude-tests] [--json]
 agy-fast-mem reindex . [--apply]  # Non-destructive INDEX.md date/orphan sync
 agy-fast-mem stats . [--json] [--reset]
@@ -142,9 +143,9 @@ agy-fast-mem bench .              # Read-only workspace speed & token benchmark
 agy-fast-mem swarm-brief          # 1-line CLI brief for /swarm workers
 
 # Cold --cli Bridge (~5 ms for /swarm workers & scripts)
-agy-fast-mem --cli search  '{"queries":[{"type":"text","pattern":"llHTTPRequest","fileType":"lsl","enclosing":true}]}' .
+agy-fast-mem --cli search  '{"queries":[{"type":"text","pattern":"llHTTPRequest","fileType":"lsl","enclosing":true,"contextLines":1,"exclude":"**/vendor/**"}]}' .
 agy-fast-mem --cli outline '{"paths":["scripts/demo_door.lsl"],"mode":"skeleton"}' .
-agy-fast-mem --cli slice   '{"symbols":["scripts/demo_door.lsl::default.http_response"],"padLines":1}' .
+agy-fast-mem --cli slice   '{"symbols":["scripts/demo_door.lsl::default.http_response"],"lineRanges":[{"path":"app.log","tail":20}],"padLines":1}' .
 agy-fast-mem --cli memory  '{"ops":[{"action":"savings"}]}' .
 
 # Full agy-mem v1.1 CLI Compatibility
@@ -187,8 +188,9 @@ ignore_globs = ["generated/**", "frozen/**"]
 
 ## Security, File Integrity & Hygiene
 - **Zero Git Noise:** Never modifies your repository files or `GEMINI.md` unless explicitly requested via `apply_edits`.
-- **Two-Phase Atomic Edits:** Preserves CRLF/LF line endings & UTF-8 BOM, refuses binary files (NUL-byte check), blocks `../` & symlink escapes outside `cwd`, runs in-process `RegexSet` secret guarding on memory paths, and performs `<1 ms` post-edit JSON syntax & brace-balance checks.
-- **Windows-Hardened:** Lock-safe self-upgrades (renames running `.exe` → `.old` before replacing) and zombie-free `run_checks` timeout cleanup (`taskkill /F /T /PID`).
+- **Two-Phase Atomic Edits & Strict Write Boundaries:** Preserves CRLF/LF line endings & UTF-8 BOM, refuses binary files (NUL-byte check), blocks `../` escapes, symlink escapes, Windows reserved device names (`CON`, `NUL`, `COM1`…), and NTFS alternate data streams (`:`), strictly restricts memory writes to canonical `~/.gemini/memory/` or `<cwd>/.agents/memory/`, runs in-process `RegexSet` secret guarding (including `replacement`/`new`/`replace` aliases), and performs `<1 ms` post-edit JSON syntax & brace-balance checks.
+- **Hardened Read-Only Git & Bounded I/O:** `batch_search(type:"git")` blocks mutating flags (including `branch -l`), `--no-index`/`--contents`/`--exclude-from` probes, and repo-config hooks/textconv execution (`-c core.hooksPath= -c diff.textconv= -c core.fsmonitor=false`). MCP framing enforces a strict `16 MiB` limit, regex NFA/DFA sizes are capped at `2 MiB`, and `run_checks` caps captured stdout/stderr at `4 MiB` per stream.
+- **Cross-Platform Process & Update Safety:** Zombie-free `run_checks` timeout cleanup on both Windows (`taskkill /F /T /PID`) and Unix (dedicated process group `kill -9 -<pid>`), lock-safe back-to-back Windows self-upgrades, symlink-safe install/rollback/undo, and HTTPS/TLS 1.2 downloads with exact 64-hex token `SHA256SUMS.txt` verification.
 - **Tier-1 Fast-Path Hygiene:** Keeps single small memory reads on built-in `read_file` (`6.7 ms` local allowlist) while batching multi-op searches, edits, checks, and warm memory ops through MCP.
 
 ---

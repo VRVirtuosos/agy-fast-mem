@@ -3,11 +3,13 @@ pub mod lsl;
 pub mod scripting;
 pub mod slua;
 
+use crate::config::{load_workspace_ignore_globs, Config};
 use crate::paths::{
     enforce_inline_cap, estimate_tokens, normalize_slashes, read_text_safe, SafeTextRead,
     DEFAULT_MAX_FILE_BYTES,
 };
-use crate::stats::{record_event, CodeSampleMetric, StatEvent};
+use crate::stats::{record_event_if, CodeSampleMetric, StatEvent};
+use ignore::overrides::OverrideBuilder;
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -67,6 +69,12 @@ pub fn detect_lang(path: &Path) -> &'static str {
         "go" => "go",
         "c" | "h" => "c",
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "cs" => "cs",
+        "java" => "java",
+        "kt" | "kts" => "kt",
+        "php" => "php",
+        "rb" => "rb",
+        "proto" => "proto",
         "html" | "htm" | "vue" | "svelte" => "html",
         "css" | "scss" | "less" => "css",
         "sql" => "sql",
@@ -106,10 +114,10 @@ pub fn outline_text(display_path: &str, lang: &str, content: &str, byte_len: usi
     let (symbols, header_note, warnings) = match lang {
         "lsl" => lsl::outline_lsl(&lines, byte_len),
         "slua" | "lua" => (slua::outline_slua(&lines), None, Vec::new()),
-        "ts" | "js" | "rs" | "go" | "c" | "cpp" => {
+        "ts" | "js" | "rs" | "go" | "c" | "cpp" | "cs" | "java" | "kt" | "php" | "proto" => {
             (clike::outline_clike(lang, &lines), None, Vec::new())
         }
-        "py" | "sql" | "html" | "css" | "sh" | "ps1" | "md" | "json" | "yaml" | "toml"
+        "py" | "rb" | "sql" | "html" | "css" | "sh" | "ps1" | "md" | "json" | "yaml" | "toml"
         | "dockerfile" | "makefile" | "caddy" | "ini" => (
             scripting::outline_scripting(lang, display_path, content, &lines),
             None,
@@ -254,29 +262,37 @@ pub fn run_outline_batch(
     );
     let text = format!("{inline_text}{footer}");
 
-    record_event(&StatEvent {
-        ts: crate::paths::unix_now_secs(),
-        tool: "quick_outline".into(),
-        calls: 1,
-        logical_ops: capped.len().max(1) as u64,
-        saved_bytes: saved_bytes as u64,
-        spilled_bytes: spilled_bytes as u64,
-        lsl_saved_bytes: lsl_saved_bytes as u64,
-        ..Default::default()
-    });
+    let cfg = Config::load_for_workspace(cwd);
+    record_event_if(
+        cfg.stats_tracking,
+        &StatEvent {
+            ts: crate::paths::unix_now_secs(),
+            tool: "quick_outline".into(),
+            calls: 1,
+            logical_ops: capped.len().max(1) as u64,
+            saved_bytes: saved_bytes as u64,
+            spilled_bytes: spilled_bytes as u64,
+            lsl_saved_bytes: lsl_saved_bytes as u64,
+            ..Default::default()
+        },
+    );
 
     OutlineBatchResult { text }
 }
 
-/// Comment- and string-aware `{ } / ( ) / [ ]` balance checker for `.lsl`, `.js`, `.ts`, `.rs`, `.go`, `.c`, `.cpp`.
+/// Comment- and string-aware `{ } / ( ) / [ ]` balance checker for C-family & LSL languages.
 pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
-    if !matches!(lang, "lsl" | "js" | "ts" | "rs" | "go" | "c" | "cpp") {
+    if !matches!(
+        lang,
+        "lsl" | "js" | "ts" | "rs" | "go" | "c" | "cpp" | "cs" | "java" | "kt" | "proto"
+    ) {
         return None;
     }
     let allow_single_str = matches!(lang, "js" | "ts");
     let allow_backtick = matches!(lang, "js" | "ts" | "go");
     let is_rust = lang == "rs";
-    let allow_char_lit = matches!(lang, "rs" | "go" | "c" | "cpp");
+    let is_lsl = lang == "lsl";
+    let allow_char_lit = matches!(lang, "rs" | "go" | "c" | "cpp" | "cs" | "java" | "kt");
     let mut curly: i32 = 0;
     let mut paren: i32 = 0;
     let mut bracket: i32 = 0;
@@ -370,9 +386,9 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
             }
             i += 1;
         }
-        // Single/double quotes don't span lines in LSL/C/Go unless escaped; backticks do.
+        // LSL double-quoted strings and JS/TS/Go backticks can span multiple lines; reset others at EOL.
         if let Some(d) = str_delim {
-            if d != '`' {
+            if d != '`' && !(is_lsl && d == '"') {
                 str_delim = None;
             }
         }
@@ -391,6 +407,9 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
     if in_block_comment {
         problems.push("unclosed `/* ... */` block comment".into());
     }
+    if is_lsl && str_delim == Some('"') {
+        problems.push("unclosed `\"...\"` LSL string literal".into());
+    }
     if problems.is_empty() {
         None
     } else {
@@ -399,30 +418,50 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
 }
 
 /// Samples real workspace source files (and LSL/SLua files) for `agy-fast-mem stats`.
+/// Uses directory-level pruning and respects `<workspace>/.agents/agy-fast-mem.toml` `ignore_globs`.
 pub fn sample_workspace_outline_savings(workspace: &Path) -> CodeSampleMetric {
     let mut code_files: Vec<PathBuf> = Vec::new();
     let mut lsl_files: Vec<PathBuf> = Vec::new();
 
-    let walker = WalkBuilder::new(workspace)
-        .hidden(true)
-        .git_ignore(true)
-        .max_depth(Some(5))
-        .build();
+    let mut wb = WalkBuilder::new(workspace);
+    wb.hidden(true).git_ignore(true).max_depth(Some(5));
+    let custom_globs = load_workspace_ignore_globs(workspace);
+    if !custom_globs.is_empty() {
+        let mut ob = OverrideBuilder::new(workspace);
+        for g in custom_globs {
+            let neg = if g.starts_with('!') { g } else { format!("!{g}") };
+            let _ = ob.add(&neg);
+        }
+        if let Ok(ov) = ob.build() {
+            wb.overrides(ov);
+        }
+    }
+    wb.filter_entry(|ent| {
+        if ent.depth() == 0 {
+            return true;
+        }
+        if ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            let nm = ent.file_name().to_string_lossy().to_lowercase();
+            return !matches!(
+                nm.as_str(),
+                ".git"
+                    | "node_modules"
+                    | "target"
+                    | "dist"
+                    | "build"
+                    | "coverage"
+                    | "__pycache__"
+                    | ".next"
+                    | ".venv"
+                    | "venv"
+            );
+        }
+        true
+    });
 
-    for ent in walker.flatten() {
+    for ent in wb.build().flatten() {
         let p = ent.path();
         if !p.is_file() {
-            continue;
-        }
-        let norm = normalize_slashes(&p.to_string_lossy()).to_lowercase();
-        if norm.contains("/node_modules/")
-            || norm.contains("/target/")
-            || norm.contains("/.git/")
-            || norm.contains("/dist/")
-            || norm.contains("/slua/")
-            || norm.contains("/slua-beta/")
-            || norm.contains("/lsl-beta/")
-        {
             continue;
         }
         let lang = detect_lang(p);
@@ -430,8 +469,10 @@ pub fn sample_workspace_outline_savings(workspace: &Path) -> CodeSampleMetric {
             if lsl_files.len() < 12 {
                 lsl_files.push(p.to_path_buf());
             }
-        } else if matches!(lang, "js" | "ts" | "rs" | "py" | "sql" | "html" | "go")
-            && code_files.len() < 20
+        } else if matches!(
+            lang,
+            "js" | "ts" | "rs" | "py" | "sql" | "html" | "go" | "cs" | "java" | "kt" | "php" | "rb"
+        ) && code_files.len() < 20
         {
             code_files.push(p.to_path_buf());
         }

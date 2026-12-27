@@ -3,12 +3,13 @@ use crate::config::Config;
 use crate::memory::check_memory_file_sanity;
 use crate::outliners::{check_brace_balance, detect_lang};
 use crate::paths::{
-    atomic_write_bytes, atomic_write_str, enforce_inline_cap, is_binary_bytes, normalize_slashes,
-    undo_dir, unix_now_secs,
+    atomic_write_bytes, atomic_write_str, canonicalize_nearest, enforce_inline_cap,
+    global_memory_dir, is_binary_bytes, normalize_slashes, path_is_inside, undo_dir,
+    unix_now_secs,
 };
 use crate::secrets::{detect_secrets, is_memory_path};
 use crate::sha256::{sha256_file, sha256_hex};
-use crate::stats::{record_event, StatEvent};
+use crate::stats::{record_event_if, StatEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -56,48 +57,96 @@ pub struct ApplyEditsOpts {
     pub max_bytes: Option<usize>,
 }
 
+fn is_windows_reserved_or_ads(name: &str) -> bool {
+    if name.contains(':') {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn canonicalize_within_cwd(cwd: &Path, raw_path: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("Empty file path".into());
     }
-    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let candidate = {
-        let p = PathBuf::from(trimmed);
-        if p.is_absolute() {
-            p
-        } else {
-            cwd_canon.join(p)
-        }
+    let cwd_canon = canonicalize_nearest(cwd);
+    let raw_p = PathBuf::from(trimmed);
+    let candidate = if raw_p.is_absolute() {
+        raw_p
+    } else {
+        cwd_canon.join(raw_p)
     };
 
-    // Walk up to nearest existing ancestor to canonicalize cleanly and block `../` symlink escapes.
-    let mut probe = candidate.as_path();
-    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
-    while !probe.exists() {
-        if let Some(nm) = probe.file_name() {
-            tail_parts.push(nm.to_os_string());
+    // Forward component walk: canonicalizes every existing prefix (resolving symlinks/junctions),
+    // rejects `..` inside non-existent tails, and blocks Windows reserved devices & NTFS ADS colons.
+    let mut resolved = PathBuf::new();
+    let mut all_existed = true;
+    for comp in candidate.components() {
+        match comp {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if all_existed && resolved.exists() {
+                    resolved.pop();
+                } else {
+                    return Err(format!("Path traversal blocked: {trimmed}"));
+                }
+            }
+            Component::Normal(nm) => {
+                let nm_str = nm.to_string_lossy();
+                if is_windows_reserved_or_ads(&nm_str) {
+                    return Err(format!(
+                        "Unsafe reserved device or NTFS stream name blocked: {trimmed}"
+                    ));
+                }
+                resolved.push(nm);
+                if all_existed {
+                    if resolved.exists() {
+                        resolved = fs::canonicalize(&resolved)
+                            .map_err(|e| format!("Failed resolving {trimmed}: {e}"))?;
+                    } else {
+                        all_existed = false;
+                    }
+                }
+            }
         }
-        let Some(parent) = probe.parent() else {
-            return Err(format!("Invalid path: {trimmed}"));
-        };
-        probe = parent;
-    }
-    let mut resolved = fs::canonicalize(probe)
-        .map_err(|e| format!("Failed resolving ancestor for {trimmed}: {e}"))?;
-    for part in tail_parts.into_iter().rev() {
-        if part == ".." {
-            return Err(format!("Path traversal blocked: {trimmed}"));
-        }
-        resolved.push(part);
     }
 
-    let cwd_norm = normalize_slashes(&cwd_canon.to_string_lossy()).to_lowercase();
-    let res_norm = normalize_slashes(&resolved.to_string_lossy()).to_lowercase();
-    let cwd_prefix = format!("{}/", cwd_norm.trim_end_matches('/'));
-    let inside_cwd = res_norm == cwd_norm.trim_end_matches('/') || res_norm.starts_with(&cwd_prefix);
-    let inside_mem = is_memory_path(&resolved.to_string_lossy(), &cwd_canon.to_string_lossy());
-    if !inside_cwd && !inside_mem {
+    // Strict write authorization: ONLY canonical cwd, canonical global_memory_dir(), or <cwd>/.agents/memory/
+    let global_mem = canonicalize_nearest(&global_memory_dir());
+    let proj_mem = canonicalize_nearest(&cwd_canon.join(".agents").join("memory"));
+    let authorized = path_is_inside(&resolved, &cwd_canon)
+        || path_is_inside(&resolved, &global_mem)
+        || path_is_inside(&resolved, &proj_mem);
+    if !authorized {
         return Err(format!(
             "Write boundary violation: `{trimmed}` resolves outside cwd `{}`",
             cwd_canon.display()
@@ -315,6 +364,7 @@ struct PlannedWrite {
     orig_raw_bytes: Option<Vec<u8>>,
     old_lf: String,
     new_lf: String,
+    diff_preview: String,
     is_crlf: bool,
     has_bom: bool,
     summary_line: String,
@@ -525,11 +575,25 @@ pub fn cmd_undo_last(list_only: bool, dry_run: bool, force: bool) -> Result<Stri
             ));
             continue;
         }
+        if fs::symlink_metadata(&target)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "Refusing undo-last on symlink target: {}",
+                ent.disp
+            ));
+        }
         if ent.existed_before {
             let Some(ref bname) = ent.backup_file else {
                 out.push_str(&format!("  [WARN] {} (backup file missing)\n", ent.disp));
                 continue;
             };
+            if bname.contains('/') || bname.contains('\\') || bname.contains("..") {
+                return Err(format!(
+                    "Invalid backup filename `{bname}` in undo manifest"
+                ));
+            }
             let orig = fs::read(latest_dir.join(bname))
                 .map_err(|e| format!("Failed reading backup for {}: {e}", ent.disp))?;
             if !dry_run {
@@ -614,7 +678,7 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
             if is_mem {
                 let hits = detect_secrets(&new_lf);
                 if !hits.is_empty() {
-                    record_event(&StatEvent::secret_blocked("apply_edits"));
+                    record_event_if(cfg.stats_tracking, &StatEvent::secret_blocked("apply_edits"));
                     let labels: Vec<&str> = hits.iter().map(|h| h.label).collect();
                     errors.push(format!(
                         "{disp}: BLOCKED potential secret ({}) in memory file",
@@ -625,12 +689,14 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
             }
             let sanity = post_edit_sanity_warnings(&resolved, &new_lf, is_mem);
             let lines_cnt = new_lf.lines().count();
+            let diff_preview = compact_diff(&old_lf, &new_lf);
             planned.push(PlannedWrite {
                 disp: disp.clone(),
                 resolved,
                 orig_raw_bytes,
                 old_lf,
                 new_lf,
+                diff_preview,
                 is_crlf: false,
                 has_bom: false,
                 summary_line: format!("CREATE {disp} ({lines_cnt} lines)"),
@@ -679,12 +745,16 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
 
         let mut cur = old_lf.clone();
         let mut ranges_changed = Vec::new();
+        let mut hunk_diffs: Vec<String> = Vec::new();
         let mut drift_count = 0usize;
         let mut file_failed = false;
 
         for (hi, h) in hunks.iter().enumerate() {
             match apply_single_hunk(&cur, h) {
                 Ok((next, sl, el, drifted, count)) => {
+                    if hunk_diffs.len() < 6 {
+                        hunk_diffs.push(compact_diff(&cur, &next));
+                    }
                     cur = next;
                     if count > 1 {
                         ranges_changed.push(format!("L{sl}-L{el} ({count}x)"));
@@ -709,7 +779,7 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
         if is_mem {
             let hits = detect_secrets(&cur);
             if !hits.is_empty() {
-                record_event(&StatEvent::secret_blocked("apply_edits"));
+                record_event_if(cfg.stats_tracking, &StatEvent::secret_blocked("apply_edits"));
                 let labels: Vec<&str> = hits.iter().map(|h| h.label).collect();
                 errors.push(format!(
                     "{disp}: BLOCKED potential secret ({}) in memory file",
@@ -726,12 +796,28 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
             String::new()
         };
         let eol_tag = if is_crlf { "CRLF" } else { "LF" };
+        let mut diff_preview = if hunks.len() <= 1 {
+            compact_diff(&old_lf, &cur)
+        } else {
+            let mut joined = hunk_diffs.join("");
+            if hunks.len() > 6 {
+                joined.push_str(&format!(
+                    "  ... ({} additional hunk diff(s) omitted)\n",
+                    hunks.len() - 6
+                ));
+            }
+            joined
+        };
+        if diff_preview.is_empty() {
+            diff_preview = "  (no byte changes)\n".into();
+        }
         planned.push(PlannedWrite {
             disp: disp.clone(),
             resolved,
             orig_raw_bytes,
             old_lf,
             new_lf: cur,
+            diff_preview,
             is_crlf,
             has_bom,
             summary_line: format!(
@@ -776,7 +862,7 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
         committed += 1;
         let prefix = if opts.dry_run { "[DRY RUN] " } else { "" };
         full_out.push_str(&format!("{prefix}{}\n", pw.summary_line));
-        full_out.push_str(&compact_diff(&pw.old_lf, &pw.new_lf));
+        full_out.push_str(&pw.diff_preview);
         for w in &pw.sanity_warnings {
             full_out.push_str(&format!("  [SANITY WARN] {w}\n"));
         }
@@ -831,14 +917,17 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
     );
 
     if !opts.dry_run {
-        record_event(&StatEvent {
-            ts: unix_now_secs(),
-            tool: "apply_edits".into(),
-            calls: 1,
-            logical_ops: logical_ops.max(1) as u64,
-            spilled_bytes: spilled_bytes as u64,
-            ..Default::default()
-        });
+        record_event_if(
+            cfg.stats_tracking,
+            &StatEvent {
+                ts: unix_now_secs(),
+                tool: "apply_edits".into(),
+                calls: 1,
+                logical_ops: logical_ops.max(1) as u64,
+                spilled_bytes: spilled_bytes as u64,
+                ..Default::default()
+            },
+        );
     }
 
     ApplyEditsResult {

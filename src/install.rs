@@ -5,7 +5,8 @@ use crate::memory::{
 };
 use crate::outliners::{outline_file, sample_workspace_outline_savings};
 use crate::paths::{
-    atomic_write_str, gemini_home, global_memory_dir, plugin_install_dir, rollback_dir, today_iso,
+    atomic_write_str, gemini_home, global_memory_dir, plugin_install_dir, rollback_dir, spills_dir,
+    today_iso, undo_dir, unix_now_secs,
 };
 use crate::search::{run_batch_search_with_stats, SearchQuery};
 use crate::stats::startup_savings_oneliner;
@@ -26,18 +27,25 @@ fn bin_filename() -> &'static str {
     }
 }
 
-/// Copies a directory recursively (fallback when cross-volume rename isn't possible).
+/// Copies a directory recursively (fallback when cross-volume rename isn't possible),
+/// strictly skipping symlinks so legacy backups can never traverse outside the plugin folder.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
     for ent in fs::read_dir(src)
         .map_err(|e| format!("Failed reading {}: {e}", src.display()))?
         .flatten()
     {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let sp = ent.path();
         let dp = dst.join(ent.file_name());
-        if sp.is_dir() {
+        if ft.is_dir() {
             copy_dir_recursive(&sp, &dp)?;
-        } else {
+        } else if ft.is_file() {
             fs::copy(&sp, &dp)
                 .map_err(|e| format!("Failed copying {} -> {}: {e}", sp.display(), dp.display()))?;
         }
@@ -48,8 +56,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 fn remove_dir_best_effort(dir: &Path) -> bool {
     if let Ok(entries) = fs::read_dir(dir) {
         for ent in entries.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
             let p = ent.path();
-            if p.is_dir() {
+            if ft.is_symlink() {
+                let _ = fs::remove_file(&p);
+            } else if ft.is_dir() {
                 let _ = remove_dir_best_effort(&p);
             } else {
                 let _ = fs::remove_file(&p);
@@ -95,11 +108,22 @@ fn move_dir_safe(src: &Path, dst: &Path) -> Result<bool, String> {
     Ok(removed_all)
 }
 
-/// Windows lock-safe binary copy: renames any locked live `.exe` to `.old` before copying.
+/// Windows lock-safe binary copy: lazily cleans unlocked `*.old` files and rotates any locked
+/// live binary to `.exe.old` (or timestamped `.<ts>.exe.old` on back-to-back live upgrades).
 fn install_binary_lock_safe(cur_exe: &Path, target_bin: &Path) -> Result<(), String> {
-    let old_bin = target_bin.with_extension(if cfg!(windows) { "exe.old" } else { "old" });
-    if old_bin.exists() {
-        let _ = fs::remove_file(&old_bin);
+    if let Some(bin_dir) = target_bin.parent() {
+        if let Ok(entries) = fs::read_dir(bin_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_file()
+                    && p.file_name()
+                        .map(|n| n.to_string_lossy().ends_with(".old"))
+                        .unwrap_or(false)
+                {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
     }
     let same_path = fs::canonicalize(cur_exe)
         .ok()
@@ -110,16 +134,29 @@ fn install_binary_lock_safe(cur_exe: &Path, target_bin: &Path) -> Result<(), Str
         return Ok(());
     }
 
+    let mut rotated_old: Option<PathBuf> = None;
     if target_bin.exists() {
-        // Proactively rename existing binary so Windows doesn't fail with OS Error 32 when MCP holds it open.
-        if fs::rename(target_bin, &old_bin).is_err() {
-            let _ = fs::remove_file(target_bin);
+        let primary_old = target_bin.with_extension(if cfg!(windows) { "exe.old" } else { "old" });
+        if fs::rename(target_bin, &primary_old).is_ok() {
+            rotated_old = Some(primary_old);
+        } else {
+            let ts = unix_now_secs();
+            let fallback_old = target_bin.with_file_name(if cfg!(windows) {
+                format!("agy-fast-mem.{ts}.exe.old")
+            } else {
+                format!("agy-fast-mem.{ts}.old")
+            });
+            if fs::rename(target_bin, &fallback_old).is_ok() {
+                rotated_old = Some(fallback_old);
+            } else {
+                let _ = fs::remove_file(target_bin);
+            }
         }
     }
     fs::copy(cur_exe, target_bin)
         .map_err(|e| format!("Failed copying binary to {}: {e}", target_bin.display()))?;
-    if old_bin.exists() {
-        let _ = fs::remove_file(&old_bin);
+    if let Some(ref old_p) = rotated_old {
+        let _ = fs::remove_file(old_p);
     }
     #[cfg(unix)]
     {
@@ -303,6 +340,9 @@ fn is_valid_release_tag(tag: &str) -> bool {
 fn fetch_text_http(url: &str) -> Result<String, String> {
     let curl = Command::new("curl")
         .args([
+            "--proto",
+            "=https",
+            "--tlsv1.2",
             "-fsSL",
             "--connect-timeout",
             "10",
@@ -352,6 +392,9 @@ fn fetch_text_http(url: &str) -> Result<String, String> {
 fn download_file_http(url: &str, dest: &Path) -> Result<(), String> {
     let curl = Command::new("curl")
         .args([
+            "--proto",
+            "=https",
+            "--tlsv1.2",
             "-fsSL",
             "--connect-timeout",
             "10",
@@ -459,10 +502,20 @@ pub fn cmd_update(check_only: bool, force: bool) -> Result<String, String> {
             .map_err(|e| format!("Failed reading SHA256SUMS.txt: {e}"))?;
         let expected_hash = sums_txt
             .lines()
-            .find(|l| l.contains(asset))
-            .and_then(|l| l.split_whitespace().next())
-            .map(|h| h.to_lowercase())
-            .ok_or_else(|| format!("Checksum for `{asset}` not found in SHA256SUMS.txt"))?;
+            .find_map(|l| {
+                let mut toks = l.split_whitespace();
+                let hash = toks.next()?;
+                let fname = toks.next()?.trim_start_matches('*');
+                if fname == asset
+                    && hash.len() == 64
+                    && hash.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    Some(hash.to_lowercase())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| format!("Valid SHA-256 entry for `{asset}` not found in SHA256SUMS.txt"))?;
         let actual_hash = crate::sha256::sha256_file(&tmp_bin)?;
         if actual_hash != expected_hash {
             return Err(format!(
@@ -522,6 +575,78 @@ pub fn cmd_update(check_only: bool, force: bool) -> Result<String, String> {
 
     let _ = fs::remove_dir_all(&tmp_dir);
     result
+}
+
+/// Reclaims disk space from spill files, undo snapshots, and unlocked `*.old` binaries
+/// without touching `~/.gemini/memory/` or `stats.jsonl`.
+pub fn cmd_clean_cache(dry_run: bool) -> Result<String, String> {
+    let mut removed_files = 0usize;
+    let mut reclaimed_bytes = 0u64;
+
+    let mut clean_dir_contents = |dir: &Path| {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for ent in entries.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            let p = ent.path();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                if dry_run || fs::remove_file(&p).is_ok() {
+                    removed_files += 1;
+                    reclaimed_bytes += sz;
+                }
+            } else if ft.is_dir() {
+                let mut dir_bytes = 0u64;
+                let mut dir_files = 0usize;
+                if let Ok(sub) = fs::read_dir(&p) {
+                    for se in sub.flatten() {
+                        if se.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                            dir_bytes += se.metadata().map(|m| m.len()).unwrap_or(0);
+                            dir_files += 1;
+                        }
+                    }
+                }
+                if dry_run || fs::remove_dir_all(&p).is_ok() {
+                    removed_files += dir_files.max(1);
+                    reclaimed_bytes += dir_bytes;
+                }
+            }
+        }
+    };
+
+    clean_dir_contents(&spills_dir());
+    clean_dir_contents(&undo_dir());
+
+    let bin_dir = plugin_install_dir().join("bin");
+    if let Ok(entries) = fs::read_dir(&bin_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && p.file_name()
+                    .map(|n| n.to_string_lossy().ends_with(".old"))
+                    .unwrap_or(false)
+            {
+                let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                if dry_run || fs::remove_file(&p).is_ok() {
+                    removed_files += 1;
+                    reclaimed_bytes += sz;
+                }
+            }
+        }
+    }
+
+    let prefix = if dry_run { "[DRY RUN] " } else { "" };
+    let kb = reclaimed_bytes as f64 / 1024.0;
+    Ok(format!(
+        "{prefix}Cache cleanup: {removed_files} item(s) {} ({kb:.1} KB; memories & stats.jsonl preserved).",
+        if dry_run { "would be removed" } else { "removed" }
+    ))
 }
 
 pub fn cmd_uninstall() -> Result<(), String> {
@@ -1012,11 +1137,11 @@ pub fn cmd_bench(workspace: &Path) {
 
     // 2. 6-query cross-domain batch_search (code + memory + git)
     let queries = vec![
-        SearchQuery { qtype: "text".into(), pattern: "function".into(), path: None, file_type: None, case_sensitive: None, mode: Some("count".into()), enclosing: None, max_matches: Some(10), max_matches_per_file: Some(2), include_archive: None, scope: None, args: None },
-        SearchQuery { qtype: "text".into(), pattern: "state_entry".into(), path: None, file_type: Some("lsl".into()), case_sensitive: None, mode: Some("count".into()), enclosing: None, max_matches: Some(10), max_matches_per_file: Some(2), include_archive: None, scope: None, args: None },
-        SearchQuery { qtype: "glob".into(), pattern: "**/*.lsl".into(), path: None, file_type: None, case_sensitive: None, mode: None, enclosing: None, max_matches: Some(15), max_matches_per_file: None, include_archive: None, scope: None, args: None },
-        SearchQuery { qtype: "git".into(), pattern: "status --short".into(), path: None, file_type: None, case_sensitive: None, mode: None, enclosing: None, max_matches: None, max_matches_per_file: None, include_archive: None, scope: None, args: None },
-        SearchQuery { qtype: "memory".into(), pattern: "deploy".into(), path: None, file_type: None, case_sensitive: None, mode: None, enclosing: None, max_matches: Some(5), max_matches_per_file: None, include_archive: Some(false), scope: Some("all".into()), args: None },
+        SearchQuery { qtype: "text".into(), pattern: "function".into(), path: None, file_type: None, case_sensitive: None, mode: Some("count".into()), enclosing: None, max_matches: Some(10), max_matches_per_file: Some(2), include_archive: None, scope: None, args: None, context_lines: None, exclude: None },
+        SearchQuery { qtype: "text".into(), pattern: "state_entry".into(), path: None, file_type: Some("lsl".into()), case_sensitive: None, mode: Some("count".into()), enclosing: None, max_matches: Some(10), max_matches_per_file: Some(2), include_archive: None, scope: None, args: None, context_lines: None, exclude: None },
+        SearchQuery { qtype: "glob".into(), pattern: "**/*.lsl".into(), path: None, file_type: None, case_sensitive: None, mode: None, enclosing: None, max_matches: Some(15), max_matches_per_file: None, include_archive: None, scope: None, args: None, context_lines: None, exclude: None },
+        SearchQuery { qtype: "git".into(), pattern: "status --short".into(), path: None, file_type: None, case_sensitive: None, mode: None, enclosing: None, max_matches: None, max_matches_per_file: None, include_archive: None, scope: None, args: None, context_lines: None, exclude: None },
+        SearchQuery { qtype: "memory".into(), pattern: "deploy".into(), path: None, file_type: None, case_sensitive: None, mode: None, enclosing: None, max_matches: Some(5), max_matches_per_file: None, include_archive: Some(false), scope: Some("all".into()), args: None, context_lines: None, exclude: None },
     ];
     let t_bs = Instant::now();
     let bs_res = run_batch_search_with_stats(workspace, &queries, None, false);

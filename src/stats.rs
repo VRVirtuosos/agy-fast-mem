@@ -105,11 +105,10 @@ impl CumulativeStats {
     }
 }
 
-/// Appends a single tiny NDJSON stat event to `~/.gemini/cache/agy-fast-mem/stats.jsonl`.
-/// Never called from `SessionStart` (which remains 100% read-only) and never fails the caller.
-pub fn record_event(ev: &StatEvent) {
-    let cfg = Config::load();
-    if !cfg.stats_tracking {
+/// Appends a single tiny NDJSON stat event to `~/.gemini/cache/agy-fast-mem/stats.jsonl`
+/// when `enabled` is true (avoids re-reading `config.toml` when the caller already loaded `Config`).
+pub fn record_event_if(enabled: bool, ev: &StatEvent) {
+    if !enabled {
         return;
     }
     let dir = cache_dir();
@@ -125,9 +124,49 @@ pub fn record_event(ev: &StatEvent) {
     }
 }
 
+/// Appends a single tiny NDJSON stat event to `~/.gemini/cache/agy-fast-mem/stats.jsonl`.
+/// Never called from `SessionStart` (which remains 100% read-only) and never fails the caller.
+pub fn record_event(ev: &StatEvent) {
+    let cfg = Config::load();
+    record_event_if(cfg.stats_tracking, ev);
+}
+
 pub fn load_cumulative_stats() -> CumulativeStats {
     let base_path = stats_base_path();
     let log_path = stats_log_path();
+
+    // Lock-free atomic compaction: rename `stats.jsonl` to a unique `.compact` file FIRST so
+    // concurrent subagents append safely into a brand-new `stats.jsonl` with zero lost/doubled events.
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > COMPACT_LOG_THRESHOLD_BYTES {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let compact_path = cache_dir().join(format!("stats.{nanos}.compact"));
+            if fs::rename(&log_path, &compact_path).is_ok() {
+                let mut merged: CumulativeStats = read_clean(&base_path)
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                if let Some(raw_old) = read_clean(&compact_path) {
+                    for line in raw_old.lines() {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            if let Ok(ev) = serde_json::from_str::<StatEvent>(t) {
+                                merged.apply(&ev);
+                            }
+                        }
+                    }
+                }
+                merged.finalize_derived();
+                if let Ok(json_base) = serde_json::to_string_pretty(&merged) {
+                    if atomic_write_str(&base_path, &json_base).is_ok() {
+                        let _ = fs::remove_file(&compact_path);
+                    }
+                }
+            }
+        }
+    }
 
     let mut agg: CumulativeStats = read_clean(&base_path)
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -145,18 +184,6 @@ pub fn load_cumulative_stats() -> CumulativeStats {
         }
     }
     agg.finalize_derived();
-
-    // Lazy compaction when append-only log grows beyond 256 KB
-    if let Ok(meta) = fs::metadata(&log_path) {
-        if meta.len() > COMPACT_LOG_THRESHOLD_BYTES {
-            if let Ok(json_base) = serde_json::to_string_pretty(&agg) {
-                if atomic_write_str(&base_path, &json_base).is_ok() {
-                    let _ = fs::write(&log_path, "");
-                }
-            }
-        }
-    }
-
     agg
 }
 

@@ -4,6 +4,44 @@ All notable updates to **`agy-fast-mem`** are documented here in clear, plain En
 
 ---
 
+## v1.2.0 — Comprehensive Red-Team Security Hardening, Outliner & Diff Accuracy, Shared WalkCache Speedups, `contextLines`/`exclude`/`tail`, `clean-cache` & 24+ Languages
+
+**Summary:** A deep red-team security audit, bug-fix, performance optimization, and zero-bloat feature release covering 23 findings across MCP framing, write boundaries, read-only Git execution, Unix/Windows subprocess safety, LSL/SLua outliners, shared filesystem walks, and 6 new first-class languages — keeping the exact same **6 MCP tools** (`<= 5.5 KB` schemas) and **zero new third-party crates**.
+
+### Security Hardening
+- **Closed `PreToolUse` Secret-Guard Alias Bypass (`src/hooks.rs`):** Updated `extract_memory_writes` on `apply_edits` hunks to inspect `"replacement"`, `"new"`, and `"replace"` aliases (matching the serde aliases on `EditHunk`), closing a subtle bypass where an agent using `"new"` or `"replace"` could slip past the hook-level secret check.
+- **Strict Write-Boundary, Path-Traversal, Windows Device & Symlink Protection (`src/edits.rs`, `src/paths.rs`):**
+  - Rewrote `canonicalize_within_cwd` with a forward `Component` walk that rejects `..` inside non-existent path tails, refuses Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`) and NTFS alternate data stream colons (`:`), and strictly authorizes writes **only** inside canonical `cwd`, canonical `~/.gemini/memory/`, or `<canonical_cwd>/.agents/memory/` (closing `/outside/.agents/memory/file.md` escape).
+  - Tightened `resolve_memory_file` direct-path lookup to require both `.md` extension and canonical containment inside the active global or project memory store.
+  - Hardened `undo-last` against `backup_file` path traversal (`/`, `\`, `..`) and symlink-swap targets (`fs::symlink_metadata`), and made recursive installer/rollback copies and removals symlink-safe (`src/install.rs`).
+- **Hardened Read-Only `batch_search(type:"git")` (`src/search.rs`):**
+  - Closed the live `git branch -l <name>` mutation bypass (where `-l` means `--create-reflog`, not `--list`) — only `--list` is accepted for listing branches.
+  - Hardened `git` subprocess execution with `--no-pager -c core.fsmonitor=false -c diff.external= -c diff.textconv= -c core.hooksPath=` so hostile repo configs cannot run arbitrary hooks or textconv programs during search.
+  - Blocked `--no-index`, `--contents*`, `--ignore-revs-file*`, `--exclude-from*`, `-O*`, `--orderfile*`, `--git-dir=*`, and `--work-tree=*` arbitrary-file/outside-repo probes while preserving read-only `git rev-parse --git-dir`.
+- **Bounded 16 MiB MCP Framing & Anti-Desync (`src/mcp.rs`):** Added `MAX_MCP_MESSAGE_BYTES = 16 MiB` bounded line and `Content-Length` reads (`read_bounded_line`), returning JSON-RPC `-32700` and cleanly closing the connection on fatal framing oversize so neither memory exhaustion nor frame desync can occur.
+- **Hardened SHA-256 Verification & HTTPS/TLS 1.2 Downloads (`src/install.rs`, `install.ps1`, `install.sh`):** Enforced `--proto =https --tlsv1.2` on `curl` downloads, exact 64-hex whitespace-token filename matching against `SHA256SUMS.txt` across Rust/PowerShell/POSIX installers, and strict `^[A-Za-z0-9_,]+$` validation on `--tools=` in `install.sh`.
+- **ReDoS & Stream-Cap Guards (`src/search.rs`, `src/checks.rs`):** Added 2 MiB `RegexMatcherBuilder` NFA/DFA size limits, 512-char glob length caps, and 4 MiB per-stream stdout/stderr capture caps in `run_checks` (draining excess bytes so child commands never deadlock on full pipes).
+
+### Bug Fixes & Reliability
+- **Unix Orphan Process-Group Cleanup (`src/checks.rs`):** Spawned `run_checks` child commands in their own Unix process group (`process_group(0)`) and terminated the entire group (`kill -9 -<pid>`) *before* `child.wait()` on timeout — fixing Unix timeout hangs from background grandchildren with zero PID-reuse race. Added upfront `work_dir.is_dir()` validation.
+- **LSL & SLua/Luau Outliner Fixes (`src/outliners/lsl.rs`, `src/outliners/slua.rs`, `src/outliners/mod.rs`):**
+  - LSL now persists string state across multi-line string literals (eliminating false brace imbalance warnings in both `quick_outline` and `apply_edits`) and buffers multi-line LSL function/event headers cleanly.
+  - SLua/Luau now handles `elseif` without corrupting block depth, recognizes single-line Luau `= if ... then ... else ...` expressions, and strips multi-line `[[ ... ]]` long strings so functions never close prematurely or run to EOF.
+- **Multi-Hunk Compact Diffs (`src/edits.rs`):** Replaced single first-to-last span diffing with per-hunk `@@` diff blocks (capped at 6 hunks inline) so editing both line 5 and line 500 in one file displays *both* changes cleanly instead of hiding distant hunks.
+- **Lock-Free Atomic Stats Compaction & Back-to-Back Windows Upgrades (`src/stats.rs`, `src/install.rs`):** Replaced stats log compaction with atomic `fs::rename` before merge/delete to prevent concurrent event loss, added timestamped `.exe.old` fallback rotation for back-to-back live Windows self-updates, fixed `reindex` exact `](target.md)` link matching and `|` pipe escaping, fixed quoted paths in `scan-secrets --staged`, clamped `lsl_saved_bytes <= saved_bytes` in `read_slices`, and removed legacy hardcoded workspace skips from `sample_workspace_outline_savings` in favor of workspace `ignore_globs`.
+
+### Performance & Zero-Bloat Features
+- **Shared Per-Batch `WalkCache` + Early-Exit Ripgrep (`src/search.rs`, `src/slices.rs`, `src/stats.rs`):**
+  - `batch_search` now walks the workspace directory tree **once** per batch (`WalkCache`, capped at 50,000 files) and reuses the indexed file list across all `text`, `regex`, `symbol`, `glob`, and `fuzzy` queries.
+  - `files_with_matches` stops scanning a file immediately on its first match (`Ok(false)`), `read_slices` reuses a single-pass `file_cache` across symbol extraction and line-range slicing, and all hot tools pass `cfg.stats_tracking` directly (`record_event_if`) to avoid re-reading `config.toml` per call.
+- **24+ Languages Supported (`src/outliners/`):** Added first-class outliners and `batch_search` `fileType` filters for **C# (`.cs`)**, **Java (`.java`)**, **Kotlin (`.kt`/`.kts`)**, **PHP (`.php`)**, **Ruby (`.rb`, postfix-`if`-safe)**, and **Protobuf (`.proto`)** — expanding from 18+ to **24+ languages/formats**.
+- **Search `contextLines` & `exclude`, Slice `tail`, and `clean-cache`:**
+  - `batch_search` queries now accept optional `contextLines` (`0..=3`, alias `context`) and per-query `exclude` glob (alias `excludeGlob`).
+  - `read_slices` `lineRanges` now accepts `{path, tail: N}` (alias `tailLines`) to read the last `N` lines of any file or log without knowing its line count.
+  - Added `agy-fast-mem clean-cache [--dry-run]` to safely prune spill files, old undo snapshots, and stale `.old` binaries while keeping all Markdown memories and live stats intact.
+
+---
+
 ## v1.1.0 — Outliner & Glob Bug Fixes, Read-Only Git Hardening, Atomic `undo-last`, Self-Updater, `install.sh`, `reindex` & `scan-secrets`
 
 **Summary:** A major robustness, accuracy, and cross-platform release adding 1-line macOS/Linux installation, a pure-Rust SHA-256 self-updater, tamper-safe & secret-safe `undo-last` edit recovery, non-destructive memory `reindex`, standalone `scan-secrets` scanning, and fixing several real search, outliner, and security edge cases discovered during live dogfooding — all with **zero new MCP tools** and **zero new third-party crates**.

@@ -13,15 +13,16 @@ fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-/// Strips `//`, `/* ... */`, and string literal contents while keeping structural tokens (`{`, `}`, `(`, `)`, `;`).
+/// Strips `//`, `/* ... */`, and string literal contents (including multi-line LSL strings)
+/// while keeping structural tokens (`{`, `}`, `(`, `)`, `;`).
 fn strip_lsl_comments_and_strings(lines: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(lines.len());
     let mut in_block = false;
+    let mut in_str = false;
 
     for line in lines {
         let chars: Vec<char> = line.chars().collect();
         let mut clean = String::with_capacity(line.len());
-        let mut in_str = false;
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
@@ -178,6 +179,8 @@ pub fn outline_lsl(lines: &[&str], byte_len: usize) -> (Vec<Symbol>, Option<Stri
     let mut open_blocks: Vec<OpenBlock> = Vec::new();
     let mut active_state: Option<String> = None;
     let mut pending: Option<(PendingKind, usize)> = None;
+    // Buffers a multi-line LSL function/event header: (start_line, is_event, accumulated_header, lines_waited)
+    let mut header_buf: Option<(usize, bool, String, usize)> = None;
 
     let mut seen_fns: HashSet<String> = HashSet::new();
     let mut seen_events: HashSet<String> = HashSet::new();
@@ -192,6 +195,86 @@ pub fn outline_lsl(lines: &[&str], byte_len: usize) -> (Vec<Symbol>, Option<Stri
         let trimmed = code_line.trim();
         let opens = code_line.chars().filter(|&c| c == '{').count() as i32;
         let closes = code_line.chars().filter(|&c| c == '}').count() as i32;
+
+        // Continue accumulating a multi-line LSL function/event parameter list up to `)`
+        if let Some((h_start, is_ev, mut acc, waited)) = header_buf.take() {
+            if !trimmed.is_empty() {
+                acc.push(' ');
+                acc.push_str(trimmed);
+            }
+            if acc.contains(')') {
+                if let Some((ret_ty, nm, sig)) = parse_func_or_event_header(&acc) {
+                    if !is_ev {
+                        if opens > 0 {
+                            fn_count += 1;
+                            if !seen_fns.insert(nm.clone()) {
+                                warnings.push(format!("duplicate LSL function `{nm}` at L{h_start}"));
+                            }
+                            let sym_idx = symbols.len();
+                            symbols.push(Symbol {
+                                kind: "fn".into(),
+                                name: nm,
+                                signature: sig,
+                                start_line: h_start,
+                                end_line: line_no,
+                                est_tokens: 0,
+                            });
+                            open_blocks.push(OpenBlock {
+                                sym_idx,
+                                target_depth: 0,
+                                is_state: false,
+                            });
+                        } else {
+                            pending = Some((PendingKind::Fn { name: nm, sig }, h_start));
+                        }
+                    } else if ret_ty.is_none() {
+                        if opens > 0 {
+                            event_count += 1;
+                            let st = active_state.as_deref().unwrap_or("default");
+                            let scoped = format!("{st}.{nm}");
+                            if !seen_events.insert(scoped.clone()) {
+                                warnings.push(format!(
+                                    "duplicate LSL event handler `{scoped}` at L{h_start}"
+                                ));
+                            }
+                            let sym_idx = symbols.len();
+                            symbols.push(Symbol {
+                                kind: "event".into(),
+                                name: scoped,
+                                signature: format!("{st}.{sig}"),
+                                start_line: h_start,
+                                end_line: line_no,
+                                est_tokens: 0,
+                            });
+                            open_blocks.push(OpenBlock {
+                                sym_idx,
+                                target_depth: 1,
+                                is_state: false,
+                            });
+                        } else {
+                            pending = Some((PendingKind::Event { name: nm, sig }, h_start));
+                        }
+                    }
+                }
+            } else if !trimmed.ends_with(';') && waited < 12 {
+                header_buf = Some((h_start, is_ev, acc, waited + 1));
+            }
+            depth += opens - closes;
+            while let Some(top) = open_blocks.last() {
+                if depth <= top.target_depth {
+                    let closed = open_blocks.pop().unwrap();
+                    symbols[closed.sym_idx].end_line = line_no;
+                    symbols[closed.sym_idx].est_tokens =
+                        slice_est_tokens(lines, symbols[closed.sym_idx].start_line, line_no);
+                    if closed.is_state {
+                        active_state = None;
+                    }
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
 
         // Check if a pending Allman-style header opens its `{` on this line
         if let Some((pend_kind, pend_line)) = pending.take() {
@@ -336,6 +419,12 @@ pub fn outline_lsl(lines: &[&str], byte_len: usize) -> (Vec<Symbol>, Option<Stri
                     end_line: line_no,
                     est_tokens: slice_est_tokens(lines, line_no, line_no),
                 });
+            } else if trimmed.contains('(')
+                && !trimmed.contains(')')
+                && !trimmed.contains('=')
+                && !trimmed.ends_with(';')
+            {
+                header_buf = Some((line_no, false, trimmed.to_string(), 0));
             }
         } else if depth == 1 && active_state.is_some() && !trimmed.is_empty() {
             if let Some((None, ev_name, sig)) = parse_func_or_event_header(trimmed) {
@@ -371,6 +460,12 @@ pub fn outline_lsl(lines: &[&str], byte_len: usize) -> (Vec<Symbol>, Option<Stri
                         line_no,
                     ));
                 }
+            } else if trimmed.contains('(')
+                && !trimmed.contains(')')
+                && !trimmed.contains('=')
+                && !trimmed.ends_with(';')
+            {
+                header_buf = Some((line_no, true, trimmed.to_string(), 0));
             }
         }
 

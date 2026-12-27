@@ -20,7 +20,14 @@ for arg in "$@"; do
       INSTALL_ARGS="$INSTALL_ARGS $arg"
       ;;
     --tools=*)
-      INSTALL_ARGS="$INSTALL_ARGS --tools ${arg#--tools=}"
+      TOOLS_VAL="${arg#--tools=}"
+      case "$TOOLS_VAL" in
+        ""|*[!A-Za-z0-9_,]*)
+          echo "Invalid --tools value: $TOOLS_VAL" >&2
+          exit 1
+          ;;
+      esac
+      INSTALL_ARGS="$INSTALL_ARGS --tools $TOOLS_VAL"
       ;;
     *)
       echo "Unknown option: $arg" >&2
@@ -65,9 +72,9 @@ download() {
   url="$1"
   out="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout 10 --max-time 120 "$url" -o "$out"
+    curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 120 "$url" -o "$out"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$out" "$url"
+    wget --https-only -qO "$out" "$url"
   else
     echo "ERROR: Neither curl nor wget is installed." >&2
     exit 1
@@ -81,12 +88,9 @@ echo "Downloading $ASSET from $BASE_URL ..."
 download "$BASE_URL/$ASSET" "$BIN_PATH"
 download "$BASE_URL/SHA256SUMS.txt" "$SUMS_PATH"
 
-EXPECTED="$(grep " $ASSET\$" "$SUMS_PATH" | awk '{print $1}' | head -n 1 || true)"
+EXPECTED="$(awk -v target="$ASSET" '{ f=$2; sub(/^\*/, "", f); if (f == target && $1 ~ /^[0-9a-fA-F]{64}$/) { print $1; exit } }' "$SUMS_PATH")"
 if [ -z "$EXPECTED" ]; then
-  EXPECTED="$(grep "$ASSET" "$SUMS_PATH" | awk '{print $1}' | head -n 1 || true)"
-fi
-if [ -z "$EXPECTED" ]; then
-  echo "ERROR: Could not find SHA-256 entry for $ASSET in SHA256SUMS.txt" >&2
+  echo "ERROR: Could not find valid SHA-256 entry for $ASSET in SHA256SUMS.txt" >&2
   exit 1
 fi
 

@@ -8,24 +8,27 @@ use crate::paths::{
 };
 use crate::search::{run_batch_search, SearchQuery};
 use crate::slices::{run_read_slices, LineRangeReq, SliceRequest};
-use crate::stats::{compute_unified_savings, format_unified_savings_report, record_event, StatEvent};
+use crate::stats::{
+    compute_unified_savings, format_unified_savings_report, record_event_if, StatEvent,
+};
 use crate::templates;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::env;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 const SUPPORTED_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const DEFAULT_VERSION: &str = "2025-03-26";
+const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB DoS / OOM cap
 
 /// Returns razor-tight MCP tool JSON schemas (`<= 5,500 bytes` total across all 6 tools).
 pub fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "batch_search",
-            "description": "Batch 1-20 code/git/memory queries in 1 call via in-process ripgrep + BM25 memory. queries:[{type,pattern,fileType?,enclosing?,mode?,path?}]. Types: text|regex|symbol|glob|fuzzy|related|git|memory. fileType: lsl,slua,luau,js,ts,rs,py,sql,html,css,sh,ps1,md,json,yaml,toml,caddy,ini. mode: content|files_with_matches|count.",
+            "description": "Batch 1-20 code/git/memory queries in 1 call via in-process ripgrep + BM25 memory. queries:[{type,pattern,fileType?,enclosing?,mode?,path?,contextLines?,exclude?}]. Types: text|regex|symbol|glob|fuzzy|related|git|memory. fileType: lsl,slua,luau,js,ts,rs,py,go,c,cpp,cs,java,kt,php,rb,proto,sql,html,css,sh,ps1,md,json,yaml,toml,caddy,ini. mode: content|files_with_matches|count.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -54,7 +57,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "read_slices",
-            "description": "Extract specific symbols (path::sym1,sym2 incl. LSL default.event), merged lineRanges ({path,start,end}), or outlines across files with optional padLines.",
+            "description": "Extract specific symbols (path::sym1,sym2 incl. LSL default.event), merged lineRanges ({path,start?,end?,tail?}), or outlines across files with optional padLines.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -436,16 +439,19 @@ pub fn run_memory_ops(
     } else {
         0
     };
-    record_event(&StatEvent {
-        ts: unix_now_secs(),
-        tool: "memory_ops".into(),
-        calls: 1,
-        logical_ops: capped.len() as u64,
-        saved_bytes: saved_bytes as u64,
-        spilled_bytes: spilled_bytes as u64,
-        ps_spawns_avoided: ps_avoided,
-        ..Default::default()
-    });
+    record_event_if(
+        cfg.stats_tracking,
+        &StatEvent {
+            ts: unix_now_secs(),
+            tool: "memory_ops".into(),
+            calls: 1,
+            logical_ops: capped.len() as u64,
+            saved_bytes: saved_bytes as u64,
+            spilled_bytes: spilled_bytes as u64,
+            ps_spawns_avoided: ps_avoided,
+            ..Default::default()
+        },
+    );
 
     (all_ok, inline)
 }
@@ -563,40 +569,78 @@ enum Framing {
     Ndjson,
 }
 
-fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value, Framing)>> {
+enum ReadMsgOutcome {
+    Message(Value, Framing),
+    Eof,
+    ParseError(String),
+    FatalOversize(String),
+    IoError,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, ReadMsgOutcome> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|_| ReadMsgOutcome::IoError)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(ReadMsgOutcome::FatalOversize(format!(
+            "MCP line exceeded {max_bytes}-byte cap"
+        )));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| ReadMsgOutcome::ParseError(format!("Invalid UTF-8: {e}")))
+}
+
+fn read_mcp_message<R: BufRead>(reader: &mut R) -> ReadMsgOutcome {
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
-        }
+        let line = match read_bounded_line(reader, MAX_MCP_MESSAGE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => return ReadMsgOutcome::Eof,
+            Err(e) => return e,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if trimmed.starts_with('{') {
-            let val: Value = serde_json::from_str(trimmed)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            return Ok(Some((val, Framing::Ndjson)));
+            return match serde_json::from_str::<Value>(trimmed) {
+                Ok(val) => ReadMsgOutcome::Message(val, Framing::Ndjson),
+                Err(e) => ReadMsgOutcome::ParseError(e.to_string()),
+            };
         }
         if trimmed.to_lowercase().starts_with("content-length:") {
             let len_str = trimmed["content-length:".len()..].trim();
-            let content_len: usize = len_str
-                .parse()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let content_len: usize = match len_str.parse() {
+                Ok(n) => n,
+                Err(e) => return ReadMsgOutcome::ParseError(format!("Invalid Content-Length: {e}")),
+            };
+            if content_len > MAX_MCP_MESSAGE_BYTES {
+                return ReadMsgOutcome::FatalOversize(format!(
+                    "Content-Length {content_len} exceeds {MAX_MCP_MESSAGE_BYTES}-byte cap"
+                ));
+            }
             // Drain remaining header lines until blank line
             loop {
-                let mut hdr = String::new();
-                let hn = reader.read_line(&mut hdr)?;
-                if hn == 0 || hdr.trim().is_empty() {
-                    break;
+                match read_bounded_line(reader, 64 * 1024) {
+                    Ok(Some(hdr)) if !hdr.trim().is_empty() => continue,
+                    Ok(_) => break,
+                    Err(e) => return e,
                 }
             }
             let mut body = vec![0u8; content_len];
-            reader.read_exact(&mut body)?;
-            let val: Value = serde_json::from_slice(&body)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            return Ok(Some((val, Framing::ContentLength)));
+            if reader.read_exact(&mut body).is_err() {
+                return ReadMsgOutcome::IoError;
+            }
+            return match serde_json::from_slice::<Value>(&body) {
+                Ok(val) => ReadMsgOutcome::Message(val, Framing::ContentLength),
+                Err(e) => ReadMsgOutcome::ParseError(e.to_string()),
+            };
         }
     }
 }
@@ -625,9 +669,9 @@ pub fn run_mcp_server() {
 
     loop {
         let (msg, framing) = match read_mcp_message(&mut reader) {
-            Ok(Some(pair)) => pair,
-            Ok(None) => break,
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            ReadMsgOutcome::Message(m, f) => (m, f),
+            ReadMsgOutcome::Eof | ReadMsgOutcome::IoError => break,
+            ReadMsgOutcome::ParseError(e) => {
                 let err_resp = json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
@@ -641,7 +685,18 @@ pub fn run_mcp_server() {
                 }
                 continue;
             }
-            Err(_) => break,
+            ReadMsgOutcome::FatalOversize(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Frame rejected: {e}")
+                    }
+                });
+                let _ = write_mcp_message(&mut writer, &err_resp, Framing::Ndjson);
+                break;
+            }
         };
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let id = msg.get("id").cloned();

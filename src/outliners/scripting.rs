@@ -414,9 +414,93 @@ fn outline_json_or_yaml(lang: &str, lines: &[&str]) -> Vec<Symbol> {
     syms
 }
 
+fn rb_decl_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(module|class|def)\s+([A-Za-z_][A-Za-z0-9_:.?!=]*)")
+            .expect("valid ruby decl regex")
+    })
+}
+
+/// Ruby outliner with postfix-`if`/`unless`-safe block tracking (counts statement-leading openers + trailing `do`).
+fn outline_ruby(lines: &[&str]) -> Vec<Symbol> {
+    let mut syms: Vec<Symbol> = Vec::new();
+    let mut stack: Vec<(usize, i32)> = Vec::new();
+    let mut depth = 0i32;
+
+    for (idx, &raw) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let code = raw.split('#').next().unwrap_or(raw);
+        let t = code.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let first_tok = t
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        let mut opens = 0i32;
+        let mut closes = 0i32;
+
+        if matches!(
+            first_tok,
+            "module" | "class" | "def" | "if" | "unless" | "while" | "until" | "for" | "case" | "begin"
+        ) || t.ends_with(" do")
+            || t.contains(" do |")
+            || t.contains(" do|")
+            || t == "do"
+        {
+            opens += 1;
+        }
+        if first_tok == "end" || t.ends_with(" end") || t.ends_with(";end") {
+            closes += 1;
+        }
+
+        if let Some(cap) = rb_decl_re().captures(t) {
+            let kind_raw = &cap[1];
+            let kind = if kind_raw == "def" { "fn" } else { kind_raw };
+            let name = cap[2].to_string();
+            let sig: String = t.chars().take(100).collect();
+            let sym_idx = syms.len();
+            syms.push(Symbol {
+                kind: kind.into(),
+                name,
+                signature: sig,
+                start_line: line_no,
+                end_line: line_no,
+                est_tokens: 0,
+            });
+            if opens > closes {
+                stack.push((sym_idx, depth));
+            } else {
+                syms[sym_idx].est_tokens = slice_est_tokens(lines, line_no, line_no);
+            }
+        }
+
+        depth = (depth + opens - closes).max(0);
+        while let Some(&(_, target_d)) = stack.last() {
+            if depth <= target_d {
+                let (sym_idx, _) = stack.pop().unwrap();
+                syms[sym_idx].end_line = line_no;
+                syms[sym_idx].est_tokens = slice_est_tokens(lines, syms[sym_idx].start_line, line_no);
+            } else {
+                break;
+            }
+        }
+    }
+
+    let eof = lines.len().max(1);
+    for (sym_idx, _) in stack {
+        syms[sym_idx].end_line = eof;
+        syms[sym_idx].est_tokens = slice_est_tokens(lines, syms[sym_idx].start_line, eof);
+    }
+    syms
+}
+
 pub fn outline_scripting(lang: &str, display_path: &str, content: &str, lines: &[&str]) -> Vec<Symbol> {
     match lang {
         "py" => outline_python(lines),
+        "rb" => outline_ruby(lines),
         "sql" => outline_sql(lines),
         "html" => outline_html(lines),
         "md" => split_sections("file", display_path, display_path, content)

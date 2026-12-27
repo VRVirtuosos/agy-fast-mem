@@ -1714,7 +1714,9 @@ fn derive_topic_meta(file_name: &str, content: &str) -> (String, String, String)
     let dt = extract_verified_date(content)
         .map(String::from)
         .unwrap_or_else(today_iso);
-    (headings.join(", "), title, dt)
+    let safe_kw = headings.join(", ").replace('|', "/");
+    let safe_title = title.replace('|', "/");
+    (safe_kw, safe_title, dt)
 }
 
 /// Non-destructively syncs `.agents/memory/INDEX.md` against topic files on disk:
@@ -1767,12 +1769,18 @@ pub fn cmd_reindex(workspace: &Path, dry_run: bool) -> Result<String, String> {
 
     for line in raw_idx.lines() {
         let mut updated_line = line.to_string();
-        // Detect `[something.md](something.md)` inside table rows
-        if let (Some(lp), Some(rp)) = (line.find("]("), line.find(".md)")) {
-            if rp > lp + 2 {
-                let target = line[lp + 2..rp + 3].trim();
+        // Parse exact `[label](target.md)` inside table rows (immune to cross-column false matches)
+        if let Some(lp) = line.find("](") {
+            let after = &line[lp + 2..];
+            if let Some(rel_rp) = after.find(')') {
+                let target = after[..rel_rp].trim();
                 let target_low = target.to_lowercase();
-                if !target.contains('/') && !target.contains('\\') {
+                if target_low.ends_with(".md")
+                    && !target.contains('/')
+                    && !target.contains('\\')
+                    && !target.contains("://")
+                    && !target.chars().any(char::is_whitespace)
+                {
                     indexed_lower.insert(target_low.clone());
                     if !mem_dir.join(target).is_file() {
                         dead_links.push(target.to_string());

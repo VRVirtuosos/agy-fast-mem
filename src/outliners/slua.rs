@@ -33,16 +33,16 @@ fn slua_timer_re() -> &'static Regex {
     })
 }
 
-fn strip_lua_comment(line: &str, in_long_comment: &mut bool) -> String {
+fn strip_lua_comment(line: &str, in_long_bracket: &mut bool) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     let mut in_str: Option<u8> = None;
 
     while i < bytes.len() {
-        if *in_long_comment {
+        if *in_long_bracket {
             if i + 1 < bytes.len() && bytes[i] == b']' && bytes[i + 1] == b']' {
-                *in_long_comment = false;
+                *in_long_bracket = false;
                 i += 2;
                 continue;
             }
@@ -64,11 +64,18 @@ fn strip_lua_comment(line: &str, in_long_comment: &mut bool) -> String {
         }
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             if i + 3 < bytes.len() && bytes[i + 2] == b'[' && bytes[i + 3] == b'[' {
-                *in_long_comment = true;
+                *in_long_bracket = true;
                 i += 4;
                 continue;
             }
             break;
+        }
+        // Multi-line Lua/Luau long string literal `[[ ... ]]`
+        if b == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            *in_long_bracket = true;
+            out.push(' ');
+            i += 2;
+            continue;
         }
         if b == b'"' || b == b'\'' {
             in_str = Some(b);
@@ -85,12 +92,46 @@ fn strip_lua_comment(line: &str, in_long_comment: &mut bool) -> String {
 fn count_lua_block_delta(clean: &str) -> (i32, i32) {
     let mut opens = 0i32;
     let mut closes = 0i32;
+    let mut has_elseif = 0i32;
+    let mut has_if = false;
+    let mut has_then = false;
+    let mut has_else = false;
+    let mut has_end = false;
+
     for tok in clean.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
         match tok {
-            "function" | "then" | "do" | "repeat" => opens += 1,
-            "end" | "until" => closes += 1,
+            "function" | "then" | "do" | "repeat" => {
+                opens += 1;
+                if tok == "then" {
+                    has_then = true;
+                }
+            }
+            "elseif" => has_elseif += 1,
+            "if" => has_if = true,
+            "else" => has_else = true,
+            "end" | "until" => {
+                closes += 1;
+                if tok == "end" {
+                    has_end = true;
+                }
+            }
             _ => {}
         }
+    }
+    // `elseif ... then` does NOT have its own matching `end` in Lua/Luau!
+    opens = (opens - has_elseif).max(0);
+
+    // Single-line Luau expression `local x = if cond then a else b` (or `return if ...`) has NO `end`
+    let t = clean.trim();
+    if has_if
+        && has_then
+        && has_else
+        && !has_end
+        && !t.starts_with("if ")
+        && !t.starts_with("if(")
+        && (t.contains("= if ") || t.contains("= if(") || t.starts_with("return if "))
+    {
+        opens = (opens - 1).max(0);
     }
     (opens, closes)
 }

@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::paths::{enforce_inline_cap, unix_now_secs};
-use crate::stats::{record_event, StatEvent};
+use crate::stats::{record_event_if, StatEvent};
 use serde::Deserialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const MAX_STREAM_CAPTURE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB cap per stream (prevents RAM OOM)
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,10 +45,54 @@ fn kill_process_tree(pid: u32) {
             .stderr(Stdio::null())
             .status();
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = pid;
+        // Child was spawned in its own process group (`process_group(0)`), and this runs
+        // BEFORE `child.wait()` so the PID stays reserved (zero PID-reuse race).
+        let pgid = format!("-{pid}");
+        let res = Command::new("/bin/kill")
+            .args(["-9", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if res.is_err() {
+            let _ = Command::new("kill")
+                .args(["-9", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
+}
+
+fn read_stream_capped<R: Read>(mut reader: R, cap: usize) -> String {
+    let mut captured: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < cap {
+                    let take = (cap - captured.len()).min(n);
+                    captured.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&captured).into_owned();
+    if truncated {
+        text.push_str("\n[output capped at 4 MiB]");
+    }
+    text
 }
 
 fn compact_lines(text: &str, passed: bool) -> String {
@@ -92,6 +138,19 @@ pub fn run_single_check(cmd_spec: &CheckCmd, default_cwd: &Path) -> CheckOutcome
     let timeout = Duration::from_secs(cmd_spec.timeout_sec.unwrap_or(45).clamp(2, 180));
     let t0 = Instant::now();
 
+    if !work_dir.is_dir() {
+        let msg = format!("Check cwd not found: {}", work_dir.display());
+        return CheckOutcome {
+            name: label,
+            passed: false,
+            exit_code: -1,
+            timed_out: false,
+            elapsed_ms: 0,
+            compact_output: msg.clone(),
+            full_output: msg,
+        };
+    }
+
     let mut proc_cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
         c.args(["/c", &cmd_spec.command]);
@@ -99,6 +158,11 @@ pub fn run_single_check(cmd_spec: &CheckCmd, default_cwd: &Path) -> CheckOutcome
     } else {
         let mut c = Command::new("sh");
         c.args(["-c", &cmd_spec.command]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
         c
     };
     proc_cmd
@@ -128,18 +192,14 @@ pub fn run_single_check(cmd_spec: &CheckCmd, default_cwd: &Path) -> CheckOutcome
     let stderr_pipe = child.stderr.take();
 
     let t_out = thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut s) = stdout_pipe {
-            let _ = s.read_to_string(&mut buf);
-        }
-        buf
+        stdout_pipe
+            .map(|s| read_stream_capped(s, MAX_STREAM_CAPTURE_BYTES))
+            .unwrap_or_default()
     });
     let t_err = thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut s) = stderr_pipe {
-            let _ = s.read_to_string(&mut buf);
-        }
-        buf
+        stderr_pipe
+            .map(|s| read_stream_capped(s, MAX_STREAM_CAPTURE_BYTES))
+            .unwrap_or_default()
     });
 
     let mut timed_out = false;
@@ -306,15 +366,18 @@ pub fn run_checks_batch(
         parallel_saved_ms
     );
 
-    record_event(&StatEvent {
-        ts: unix_now_secs(),
-        tool: "run_checks".into(),
-        calls: 1,
-        logical_ops: outcomes.len() as u64,
-        spilled_bytes: spilled_bytes as u64,
-        parallel_ms_saved: parallel_saved_ms,
-        ..Default::default()
-    });
+    record_event_if(
+        cfg.stats_tracking,
+        &StatEvent {
+            ts: unix_now_secs(),
+            tool: "run_checks".into(),
+            calls: 1,
+            logical_ops: outcomes.len() as u64,
+            spilled_bytes: spilled_bytes as u64,
+            parallel_ms_saved: parallel_saved_ms,
+            ..Default::default()
+        },
+    );
 
     RunChecksBatchResult {
         all_passed,

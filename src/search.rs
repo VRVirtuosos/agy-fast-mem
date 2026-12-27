@@ -5,7 +5,7 @@ use crate::paths::{
     enforce_inline_cap, normalize_slashes, read_text_safe, unix_now_secs, SafeTextRead,
     DEFAULT_MAX_FILE_BYTES,
 };
-use crate::stats::{record_event, StatEvent};
+use crate::stats::{record_event_if, StatEvent};
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::sinks::UTF8;
 use grep_searcher::SearcherBuilder;
@@ -17,6 +17,10 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+const MAX_WALK_FILES: usize = 50_000;
+const MAX_REGEX_SIZE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GLOB_PATTERN_CHARS: usize = 512;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +39,10 @@ pub struct SearchQuery {
     pub mode: Option<String>,
     #[serde(default)]
     pub enclosing: Option<bool>,
+    #[serde(default, alias = "context")]
+    pub context_lines: Option<usize>,
+    #[serde(default, alias = "excludeGlob")]
+    pub exclude: Option<String>,
     #[serde(default)]
     pub max_matches: Option<usize>,
     #[serde(default)]
@@ -51,12 +59,11 @@ fn default_q_type() -> String {
     "text".to_string()
 }
 
-fn matches_file_type(path: &Path, filter: &str) -> bool {
+fn matches_file_type(lang: &str, path: &Path, filter: &str) -> bool {
     let f = filter.trim().to_lowercase();
     if f.is_empty() {
         return true;
     }
-    let lang = detect_lang(path);
     let ext = path
         .extension()
         .map(|s| s.to_string_lossy().to_lowercase())
@@ -72,6 +79,12 @@ fn matches_file_type(path: &Path, filter: &str) -> bool {
         "go" => lang == "go",
         "c" => lang == "c",
         "cpp" | "c++" => lang == "cpp",
+        "cs" | "csharp" => lang == "cs",
+        "java" => lang == "java",
+        "kt" | "kotlin" => lang == "kt",
+        "php" => lang == "php",
+        "rb" | "ruby" => lang == "rb",
+        "proto" | "protobuf" => lang == "proto",
         "html" | "vue" | "svelte" => lang == "html",
         "css" | "scss" => lang == "css",
         "sql" => lang == "sql",
@@ -180,218 +193,108 @@ fn is_skipped_dir_name(name: &str) -> bool {
     )
 }
 
-fn build_walker(root: &Path, workspace: &Path) -> ignore::Walk {
-    let mut wb = WalkBuilder::new(root);
-    wb.hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true);
-    let custom_globs = load_workspace_ignore_globs(workspace);
-    if !custom_globs.is_empty() {
-        let mut ob = OverrideBuilder::new(workspace);
-        for g in custom_globs {
-            let neg = if g.starts_with('!') {
-                g
-            } else {
-                format!("!{g}")
-            };
-            let _ = ob.add(&neg);
-        }
-        if let Ok(ov) = ob.build() {
-            wb.overrides(ov);
-        }
-    }
-    wb.filter_entry(|ent| {
-        if ent.depth() == 0 {
-            return true;
-        }
-        if ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            let nm = ent.file_name().to_string_lossy().to_lowercase();
-            return !is_skipped_dir_name(&nm);
-        }
-        true
-    });
-    wb.build()
-}
-
 fn rel_display(path: &Path, cwd: &Path) -> String {
     let rel = path.strip_prefix(cwd).unwrap_or(path);
     normalize_slashes(&rel.to_string_lossy())
 }
 
-fn run_grep_query(
-    q: &SearchQuery,
-    cwd: &Path,
-    outline_cache: &mut HashMap<PathBuf, Option<FileOutline>>,
-) -> String {
-    let raw_pat = q.pattern.trim();
-    if raw_pat.is_empty() {
-        return "ERROR: empty pattern".into();
+#[derive(Debug, Clone)]
+struct CandidateFile {
+    path: PathBuf,
+    disp: String,
+    disp_low: String,
+    lang: &'static str,
+    len: u64,
+}
+
+/// Shared per-batch filesystem walk cache: walks each unique `search_root` ONCE across all
+/// queries in a `batch_search` call (capped at 50,000 files to protect against accidental root scans).
+struct WalkCache {
+    workspace: PathBuf,
+    custom_globs: Vec<String>,
+    entries: HashMap<PathBuf, (Vec<CandidateFile>, bool)>,
+}
+
+impl WalkCache {
+    fn new(workspace: &Path) -> Self {
+        Self {
+            workspace: workspace.to_path_buf(),
+            custom_globs: load_workspace_ignore_globs(workspace),
+            entries: HashMap::new(),
+        }
     }
 
-    let eff_pat = if q.qtype.eq_ignore_ascii_case("symbol") {
-        format!(r"\b{}\b", regex::escape(raw_pat))
-    } else if q.qtype.eq_ignore_ascii_case("text") {
-        regex::escape(raw_pat)
-    } else {
-        raw_pat.to_string()
-    };
-
-    let case_sensitive = q.case_sensitive.unwrap_or_else(|| {
-        // Smart-case by default: uppercase in pattern -> case-sensitive
-        raw_pat.chars().any(|c| c.is_uppercase())
-    });
-
-    let matcher = match RegexMatcherBuilder::new()
-        .case_insensitive(!case_sensitive)
-        .build(&eff_pat)
-    {
-        Ok(m) => m,
-        Err(e) => return format!("ERROR: invalid regex `{raw_pat}`: {e}"),
-    };
-
-    let search_root = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sub) => {
-            let p = PathBuf::from(sub);
-            if p.is_absolute() {
-                p
+    fn get_or_walk(&mut self, root: &Path) -> &(Vec<CandidateFile>, bool) {
+        if !self.entries.contains_key(root) {
+            let mut files = Vec::new();
+            let mut capped = false;
+            if root.is_file() {
+                let len = std::fs::metadata(root).map(|m| m.len()).unwrap_or(0);
+                let disp = rel_display(root, &self.workspace);
+                let disp_low = disp.to_lowercase();
+                files.push(CandidateFile {
+                    path: root.to_path_buf(),
+                    disp,
+                    disp_low,
+                    lang: detect_lang(root),
+                    len,
+                });
             } else {
-                cwd.join(p)
-            }
-        }
-        None => cwd.to_path_buf(),
-    };
-
-    let mode = q.mode.as_deref().unwrap_or("content").to_lowercase();
-    let max_matches = q.max_matches.unwrap_or(24).clamp(1, 200);
-    let max_per_file = q.max_matches_per_file.unwrap_or(3).clamp(1, 50);
-    let want_enclosing = q.enclosing.unwrap_or(false) || q.qtype.eq_ignore_ascii_case("symbol");
-    let ft_filter = q.file_type.as_deref().unwrap_or("");
-
-    let mut lines_out: Vec<String> = Vec::new();
-    let mut file_counts: Vec<(String, usize)> = Vec::new();
-    let mut total_hits = 0usize;
-    let mut omitted_hits = 0usize;
-
-    let files_to_scan: Vec<PathBuf> = if search_root.is_file() {
-        vec![search_root]
-    } else {
-        build_walker(&search_root, cwd)
-            .flatten()
-            .filter_map(|ent| {
-                let p = ent.path();
-                if !p.is_file() || is_noisy_artifact(p) {
-                    return None;
-                }
-                if !ft_filter.is_empty() && !matches_file_type(p, ft_filter) {
-                    return None;
-                }
-                if let Ok(m) = std::fs::metadata(p) {
-                    if m.len() > DEFAULT_MAX_FILE_BYTES as u64 {
-                        return None;
+                let mut wb = WalkBuilder::new(root);
+                wb.hidden(false)
+                    .git_ignore(true)
+                    .git_global(true)
+                    .git_exclude(true);
+                if !self.custom_globs.is_empty() {
+                    let mut ob = OverrideBuilder::new(&self.workspace);
+                    for g in &self.custom_globs {
+                        let neg = if g.starts_with('!') {
+                            g.clone()
+                        } else {
+                            format!("!{g}")
+                        };
+                        let _ = ob.add(&neg);
+                    }
+                    if let Ok(ov) = ob.build() {
+                        wb.overrides(ov);
                     }
                 }
-                Some(p.to_path_buf())
-            })
-            .collect()
-    };
+                wb.filter_entry(|ent| {
+                    if ent.depth() == 0 {
+                        return true;
+                    }
+                    if ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        let nm = ent.file_name().to_string_lossy().to_lowercase();
+                        return !is_skipped_dir_name(&nm);
+                    }
+                    true
+                });
 
-    // Parallel in-process ripgrep across all candidate files via rayon!
-    type FileHits = (PathBuf, String, Vec<(usize, String)>);
-    let mut per_file_hits: Vec<FileHits> = files_to_scan
-        .par_iter()
-        .filter_map(|fp| {
-            let mut searcher = SearcherBuilder::new().line_number(true).build();
-            let mut hits_in_file: Vec<(usize, String)> = Vec::new();
-            let _ = searcher.search_path(
-                &matcher,
-                fp,
-                UTF8(|lnum, line| {
-                    hits_in_file.push((lnum as usize, line.trim_end().to_string()));
-                    Ok(true)
-                }),
-            );
-            if hits_in_file.is_empty() {
-                None
-            } else {
-                Some((fp.clone(), rel_display(fp, cwd), hits_in_file))
+                for ent in wb.build().flatten() {
+                    let p = ent.path();
+                    if !p.is_file() || is_noisy_artifact(p) {
+                        continue;
+                    }
+                    if files.len() >= MAX_WALK_FILES {
+                        capped = true;
+                        break;
+                    }
+                    let len = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                    let disp = rel_display(p, &self.workspace);
+                    let disp_low = disp.to_lowercase();
+                    files.push(CandidateFile {
+                        path: p.to_path_buf(),
+                        disp,
+                        disp_low,
+                        lang: detect_lang(p),
+                        len,
+                    });
+                }
             }
-        })
-        .collect();
-    per_file_hits.sort_by(|a, b| a.1.cmp(&b.1));
-
-    for (fp, disp, hits_in_file) in per_file_hits {
-        total_hits += hits_in_file.len();
-        file_counts.push((disp.clone(), hits_in_file.len()));
-
-        if mode == "files_with_matches" || mode == "count" {
-            continue;
+            self.entries.insert(root.to_path_buf(), (files, capped));
         }
-
-        let fo_opt = if want_enclosing {
-            outline_cache
-                .entry(fp.clone())
-                .or_insert_with(|| outline_file(&fp, &disp).ok())
-                .as_ref()
-        } else {
-            None
-        };
-
-        for (i, (lnum, text)) in hits_in_file.iter().enumerate() {
-            if i >= max_per_file {
-                omitted_hits += hits_in_file.len() - i;
-                break;
-            }
-            if lines_out.len() >= max_matches {
-                omitted_hits += 1;
-                continue;
-            }
-            let enc_tag = fo_opt
-                .and_then(|fo| find_enclosing_symbol(&fo.symbols, *lnum))
-                .map(|s| format!(" [in {}]", s.name))
-                .unwrap_or_default();
-            let snippet: String = text.trim().chars().take(130).collect();
-            lines_out.push(format!("  {disp}:{lnum}{enc_tag} | {snippet}"));
-        }
+        self.entries.get(root).unwrap()
     }
-
-    if total_hits == 0 {
-        return "  (no matches)".into();
-    }
-
-    if mode == "files_with_matches" {
-        let shown: Vec<String> = file_counts
-            .iter()
-            .take(max_matches)
-            .map(|(f, _)| format!("  {f}"))
-            .collect();
-        return format!(
-            "  {} matching file(s):\n{}",
-            file_counts.len(),
-            shown.join("\n")
-        );
-    }
-    if mode == "count" {
-        let shown: Vec<String> = file_counts
-            .iter()
-            .take(max_matches)
-            .map(|(f, c)| format!("  {f}: {c}"))
-            .collect();
-        return format!(
-            "  {total_hits} match(es) across {} file(s):\n{}",
-            file_counts.len(),
-            shown.join("\n")
-        );
-    }
-
-    let mut out = lines_out.join("\n");
-    if omitted_hits > 0 {
-        out.push_str(&format!(
-            "\n  ... ({omitted_hits} additional match(es) omitted across {} file(s))",
-            file_counts.len()
-        ));
-    }
-    out
 }
 
 fn compile_glob_regex(raw_pat: &str) -> Option<Regex> {
@@ -400,6 +303,9 @@ fn compile_glob_regex(raw_pat: &str) -> Option<Regex> {
         .replace('\\', "/")
         .trim_start_matches("./")
         .to_string();
+    if norm.is_empty() || norm.chars().count() > MAX_GLOB_PATTERN_CHARS {
+        return None;
+    }
     let chars: Vec<char> = norm.chars().collect();
     let mut rx = String::from("(?i)^");
     let mut i = 0;
@@ -448,18 +354,44 @@ fn compile_glob_regex(raw_pat: &str) -> Option<Regex> {
     Regex::new(&rx).ok()
 }
 
-fn run_glob_or_fuzzy(q: &SearchQuery, cwd: &Path) -> String {
-    let pat = q.pattern.trim().replace('\\', "/").to_lowercase();
-    if pat.is_empty() {
+fn is_excluded(excl_re: Option<&Regex>, disp_low: &str) -> bool {
+    let Some(re) = excl_re else {
+        return false;
+    };
+    re.is_match(disp_low) || re.is_match(disp_low.rsplit('/').next().unwrap_or(disp_low))
+}
+
+fn run_grep_query(
+    q: &SearchQuery,
+    cwd: &Path,
+    walk_cache: &mut WalkCache,
+    outline_cache: &mut HashMap<PathBuf, Option<FileOutline>>,
+) -> String {
+    let raw_pat = q.pattern.trim();
+    if raw_pat.is_empty() {
         return "ERROR: empty pattern".into();
     }
-    let max_m = q.max_matches.unwrap_or(30).clamp(1, 200);
-    let is_glob = q.qtype.eq_ignore_ascii_case("glob");
-    let has_slash = pat.contains('/');
-    let glob_re = if is_glob {
-        compile_glob_regex(&pat)
+
+    let eff_pat = if q.qtype.eq_ignore_ascii_case("symbol") {
+        format!(r"\b{}\b", regex::escape(raw_pat))
+    } else if q.qtype.eq_ignore_ascii_case("text") {
+        regex::escape(raw_pat)
     } else {
-        None
+        raw_pat.to_string()
+    };
+
+    let case_sensitive = q
+        .case_sensitive
+        .unwrap_or_else(|| raw_pat.chars().any(|c| c.is_uppercase()));
+
+    let matcher = match RegexMatcherBuilder::new()
+        .case_insensitive(!case_sensitive)
+        .size_limit(MAX_REGEX_SIZE_BYTES)
+        .dfa_size_limit(MAX_REGEX_SIZE_BYTES)
+        .build(&eff_pat)
+    {
+        Ok(m) => m,
+        Err(e) => return format!("ERROR: invalid regex `{raw_pat}`: {e}"),
     };
 
     let search_root = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -473,37 +405,232 @@ fn run_glob_or_fuzzy(q: &SearchQuery, cwd: &Path) -> String {
         return format!("ERROR: path not found: {}", search_root.display());
     }
 
-    let mut scored: Vec<(usize, String)> = Vec::new();
-    for ent in build_walker(&search_root, cwd).flatten() {
-        let p = ent.path();
-        if !p.is_file() || is_noisy_artifact(p) {
+    let mode = q.mode.as_deref().unwrap_or("content").to_lowercase();
+    let max_matches = q.max_matches.unwrap_or(24).clamp(1, 200);
+    let max_per_file = q.max_matches_per_file.unwrap_or(3).clamp(1, 50);
+    let ctx_lines = q.context_lines.unwrap_or(0).min(3);
+    let want_enclosing = q.enclosing.unwrap_or(false) || q.qtype.eq_ignore_ascii_case("symbol");
+    let ft_filter = q.file_type.as_deref().unwrap_or("");
+    let excl_re = q
+        .exclude
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(compile_glob_regex);
+
+    let (all_candidates, walk_capped) = walk_cache.get_or_walk(&search_root);
+    let walk_capped = *walk_capped;
+    let files_to_scan: Vec<&CandidateFile> = all_candidates
+        .iter()
+        .filter(|c| {
+            c.len <= DEFAULT_MAX_FILE_BYTES as u64
+                && (ft_filter.is_empty() || matches_file_type(c.lang, &c.path, ft_filter))
+                && !is_excluded(excl_re.as_ref(), &c.disp_low)
+        })
+        .collect();
+
+    let files_only = mode == "files_with_matches";
+    let count_only = mode == "count";
+
+    // Parallel in-process ripgrep with early-exit (files_with_matches) & bounded allocations!
+    type FileHits = (PathBuf, String, usize, Vec<(usize, String)>);
+    let mut per_file_hits: Vec<FileHits> = files_to_scan
+        .par_iter()
+        .filter_map(|cand| {
+            let mut searcher = SearcherBuilder::new().line_number(true).build();
+            let mut file_hit_count = 0usize;
+            let mut kept_hits: Vec<(usize, String)> = Vec::new();
+            let _ = searcher.search_path(
+                &matcher,
+                &cand.path,
+                UTF8(|lnum, line| {
+                    file_hit_count += 1;
+                    if files_only {
+                        return Ok(false); // instant early-exit on 1st match!
+                    }
+                    if !count_only && kept_hits.len() < max_per_file {
+                        kept_hits.push((lnum as usize, line.trim_end().to_string()));
+                    }
+                    Ok(true)
+                }),
+            );
+            if file_hit_count == 0 {
+                None
+            } else {
+                Some((cand.path.clone(), cand.disp.clone(), file_hit_count, kept_hits))
+            }
+        })
+        .collect();
+    per_file_hits.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut file_counts: Vec<(String, usize)> = Vec::new();
+    let mut total_hits = 0usize;
+    let mut omitted_hits = 0usize;
+
+    for (fp, disp, file_hit_count, kept_hits) in per_file_hits {
+        total_hits += file_hit_count;
+        file_counts.push((disp.clone(), file_hit_count));
+
+        if files_only || count_only {
             continue;
         }
-        let disp = rel_display(p, cwd);
-        let low = disp.to_lowercase();
-        let sub_low = rel_display(p, &search_root).to_lowercase();
+
+        let fo_opt = if want_enclosing {
+            outline_cache
+                .entry(fp.clone())
+                .or_insert_with(|| outline_file(&fp, &disp).ok())
+                .as_ref()
+        } else {
+            None
+        };
+
+        let ctx_src: Option<Vec<String>> = if ctx_lines > 0 && lines_out.len() < max_matches {
+            match read_text_safe(&fp, DEFAULT_MAX_FILE_BYTES) {
+                SafeTextRead::Ok { text, .. } => {
+                    Some(text.lines().map(|l| l.to_string()).collect())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        omitted_hits += file_hit_count.saturating_sub(kept_hits.len());
+
+        for (lnum, text) in &kept_hits {
+            if lines_out.len() >= max_matches {
+                omitted_hits += 1;
+                continue;
+            }
+            let enc_tag = fo_opt
+                .and_then(|fo| find_enclosing_symbol(&fo.symbols, *lnum))
+                .map(|s| format!(" [in {}]", s.name))
+                .unwrap_or_default();
+            let snippet: String = text.trim().chars().take(130).collect();
+            if let Some(ref flines) = ctx_src {
+                let start_ctx = lnum.saturating_sub(ctx_lines).max(1);
+                let end_ctx = (lnum + ctx_lines).min(flines.len());
+                for ln in start_ctx..*lnum {
+                    let csnip: String = flines[ln - 1].trim().chars().take(120).collect();
+                    lines_out.push(format!("  {disp}:{ln} - {csnip}"));
+                }
+                lines_out.push(format!("  {disp}:{lnum}{enc_tag} | {snippet}"));
+                for ln in (*lnum + 1)..=end_ctx {
+                    let csnip: String = flines[ln - 1].trim().chars().take(120).collect();
+                    lines_out.push(format!("  {disp}:{ln} - {csnip}"));
+                }
+            } else {
+                lines_out.push(format!("  {disp}:{lnum}{enc_tag} | {snippet}"));
+            }
+        }
+    }
+
+    let cap_note = if walk_capped {
+        format!("\n  [WARN: walk capped at {MAX_WALK_FILES} files — narrow cwd or path]")
+    } else {
+        String::new()
+    };
+
+    if total_hits == 0 {
+        return format!("  (no matches){cap_note}");
+    }
+
+    if files_only {
+        let shown: Vec<String> = file_counts
+            .iter()
+            .take(max_matches)
+            .map(|(f, _)| format!("  {f}"))
+            .collect();
+        return format!(
+            "  {} matching file(s):\n{}{cap_note}",
+            file_counts.len(),
+            shown.join("\n")
+        );
+    }
+    if count_only {
+        let shown: Vec<String> = file_counts
+            .iter()
+            .take(max_matches)
+            .map(|(f, c)| format!("  {f}: {c}"))
+            .collect();
+        return format!(
+            "  {total_hits} match(es) across {} file(s):\n{}{cap_note}",
+            file_counts.len(),
+            shown.join("\n")
+        );
+    }
+
+    let mut out = lines_out.join("\n");
+    if omitted_hits > 0 {
+        out.push_str(&format!(
+            "\n  ... ({omitted_hits} additional match(es) omitted across {} file(s))",
+            file_counts.len()
+        ));
+    }
+    out.push_str(&cap_note);
+    out
+}
+
+fn run_glob_or_fuzzy(q: &SearchQuery, cwd: &Path, walk_cache: &mut WalkCache) -> String {
+    let pat = q.pattern.trim().replace('\\', "/").to_lowercase();
+    if pat.is_empty() {
+        return "ERROR: empty pattern".into();
+    }
+    let max_m = q.max_matches.unwrap_or(30).clamp(1, 200);
+    let is_glob = q.qtype.eq_ignore_ascii_case("glob");
+    let has_slash = pat.contains('/');
+    let glob_re = if is_glob {
+        compile_glob_regex(&pat)
+    } else {
+        None
+    };
+    let excl_re = q
+        .exclude
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(compile_glob_regex);
+
+    let search_root = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) => {
+            let p = PathBuf::from(sub);
+            if p.is_absolute() { p } else { cwd.join(p) }
+        }
+        None => cwd.to_path_buf(),
+    };
+    if !search_root.exists() {
+        return format!("ERROR: path not found: {}", search_root.display());
+    }
+
+    let (candidates, walk_capped) = walk_cache.get_or_walk(&search_root);
+    let walk_capped = *walk_capped;
+    let mut scored: Vec<(usize, String)> = Vec::new();
+    for cand in candidates {
+        if is_excluded(excl_re.as_ref(), &cand.disp_low) {
+            continue;
+        }
+        let low = &cand.disp_low;
+        let sub_low = rel_display(&cand.path, &search_root).to_lowercase();
         if is_glob {
             let hit = glob_re
                 .as_ref()
                 .map(|r| {
-                    r.is_match(&low)
+                    r.is_match(low)
                         || r.is_match(&sub_low)
-                        || (!has_slash && r.is_match(low.rsplit('/').next().unwrap_or(&low)))
+                        || (!has_slash && r.is_match(low.rsplit('/').next().unwrap_or(low)))
                 })
                 .unwrap_or_else(|| low.contains(&pat));
             if hit {
-                scored.push((0, disp));
+                scored.push((0, cand.disp.clone()));
             }
         } else {
-            let fname = low.rsplit('/').next().unwrap_or(&low);
+            let fname = low.rsplit('/').next().unwrap_or(low);
             if fname == pat {
-                scored.push((0, disp));
+                scored.push((0, cand.disp.clone()));
             } else if fname.contains(&pat) {
-                scored.push((1, disp));
+                scored.push((1, cand.disp.clone()));
             } else if low.contains(&pat) {
-                scored.push((2, disp));
+                scored.push((2, cand.disp.clone()));
             } else {
-                // Subsequence fuzzy score
                 let mut pi = pat.chars().peekable();
                 for ch in low.chars() {
                     if pi.peek() == Some(&ch) {
@@ -511,14 +638,19 @@ fn run_glob_or_fuzzy(q: &SearchQuery, cwd: &Path) -> String {
                     }
                 }
                 if pi.peek().is_none() {
-                    scored.push((3, disp));
+                    scored.push((3, cand.disp.clone()));
                 }
             }
         }
     }
     scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let cap_note = if walk_capped {
+        format!("\n  [WARN: walk capped at {MAX_WALK_FILES} files]")
+    } else {
+        String::new()
+    };
     if scored.is_empty() {
-        return "  (no matching files)".into();
+        return format!("  (no matching files){cap_note}");
     }
     let shown: Vec<String> = scored
         .iter()
@@ -530,21 +662,17 @@ fn run_glob_or_fuzzy(q: &SearchQuery, cwd: &Path) -> String {
     } else {
         String::new()
     };
-    format!("{}{extra}", shown.join("\n"))
+    format!("{}{extra}{cap_note}", shown.join("\n"))
 }
 
-fn run_related_query(q: &SearchQuery, cwd: &Path) -> String {
+fn run_related_query(q: &SearchQuery, cwd: &Path, walk_cache: &mut WalkCache) -> String {
     let target_raw = q.pattern.trim();
     if target_raw.is_empty() {
         return "ERROR: related query requires a file path in `pattern`".into();
     }
     let target_p = {
         let p = PathBuf::from(target_raw);
-        if p.is_absolute() {
-            p
-        } else {
-            cwd.join(p)
-        }
+        if p.is_absolute() { p } else { cwd.join(p) }
     };
     let stem = target_p
         .file_stem()
@@ -556,7 +684,6 @@ fn run_related_query(q: &SearchQuery, cwd: &Path) -> String {
     let mut tests: Vec<String> = Vec::new();
     let mut lsl_peers: Vec<String> = Vec::new();
 
-    // For LSL files, extract UPPER_SNAKE_CASE link/channel constants (>= 6 chars) to find sibling LSL scripts
     let mut lsl_consts: HashSet<String> = HashSet::new();
     if lang == "lsl" {
         if let SafeTextRead::Ok { text, .. } = read_text_safe(&target_p, DEFAULT_MAX_FILE_BYTES) {
@@ -569,37 +696,26 @@ fn run_related_query(q: &SearchQuery, cwd: &Path) -> String {
     }
 
     let import_re = Regex::new(&format!(
-        r#"(?i)(?:import|require|from|include|use|mod)\b[^\n]*\b{}\b"#,
+        r#"(?i)(?:import|require|from|include|use|mod|using)\b[^\n]*\b{}\b"#,
         regex::escape(&stem)
     ))
     .ok();
     let stem_low = stem.to_lowercase();
     let target_disp = rel_display(&target_p, cwd);
 
-    let candidates: Vec<(PathBuf, String)> = build_walker(cwd, cwd)
-        .flatten()
-        .filter_map(|ent| {
-            let p = ent.path().to_path_buf();
-            if !p.is_file() || is_noisy_artifact(&p) {
-                return None;
-            }
-            let disp = rel_display(&p, cwd);
-            if disp == target_disp {
-                return None;
-            }
-            Some((p, disp))
-        })
-        .collect();
-
+    let (candidates, _) = walk_cache.get_or_walk(cwd);
     let per_file: Vec<(Option<String>, Option<String>, Option<String>)> = candidates
         .par_iter()
-        .map(|(p, disp)| {
-            let low = disp.to_lowercase();
+        .filter(|c| c.disp != target_disp)
+        .map(|cand| {
+            let low = &cand.disp_low;
             if (low.contains("test") || low.contains("spec")) && low.contains(&stem_low) {
-                return (None, Some(disp.clone()), None);
+                return (None, Some(cand.disp.clone()), None);
             }
-            if lang == "lsl" && detect_lang(p) == "lsl" && !lsl_consts.is_empty() {
-                if let SafeTextRead::Ok { text, .. } = read_text_safe(p, DEFAULT_MAX_FILE_BYTES) {
+            if lang == "lsl" && cand.lang == "lsl" && !lsl_consts.is_empty() {
+                if let SafeTextRead::Ok { text, .. } =
+                    read_text_safe(&cand.path, DEFAULT_MAX_FILE_BYTES)
+                {
                     let shared: Vec<&String> = lsl_consts
                         .iter()
                         .filter(|c| text.contains(c.as_str()))
@@ -610,15 +726,18 @@ fn run_related_query(q: &SearchQuery, cwd: &Path) -> String {
                         return (
                             None,
                             None,
-                            Some(format!("{disp} (shared: {})", names.join(", "))),
+                            Some(format!("{} (shared: {})", cand.disp, names.join(", "))),
                         );
                     }
                 }
             } else if let Some(ref re) = import_re {
-                if matches!(detect_lang(p), "js" | "ts" | "rs" | "py" | "go" | "c" | "cpp") {
-                    if let SafeTextRead::Ok { text, .. } = read_text_safe(p, 512 * 1024) {
+                if matches!(
+                    cand.lang,
+                    "js" | "ts" | "rs" | "py" | "go" | "c" | "cpp" | "cs" | "java" | "kt" | "php" | "rb"
+                ) {
+                    if let SafeTextRead::Ok { text, .. } = read_text_safe(&cand.path, 512 * 1024) {
                         if re.is_match(&text) {
-                            return (Some(disp.clone()), None, None);
+                            return (Some(cand.disp.clone()), None, None);
                         }
                     }
                 }
@@ -672,16 +791,32 @@ fn run_related_query(q: &SearchQuery, cwd: &Path) -> String {
 }
 
 fn validate_readonly_git_args(sub: &str, rest: &[String]) -> Result<(), String> {
-    // Block output-writing and external-command flags across all subcommands
+    // Block output-writing, external-file-reading, and external-command flags across all subcommands.
+    // Note: `--git-dir` (without `=`) is allowed strictly on `rev-parse` (`git rev-parse --git-dir`).
     for arg in rest {
         let low = arg.to_lowercase();
-        if low == "--output"
+        let blocked_global = low == "--output"
             || low.starts_with("--output=")
             || low == "--ext-diff"
             || low == "--textconv"
+            || low == "--no-index"
+            || low == "--contents"
+            || low.starts_with("--contents=")
+            || low == "--ignore-revs-file"
+            || low.starts_with("--ignore-revs-file=")
+            || low == "--exclude-from"
+            || low.starts_with("--exclude-from=")
+            || low == "--orderfile"
+            || low.starts_with("--orderfile=")
+            || arg == "-O"
+            || arg.starts_with("-O")
             || low == "-c"
             || low.starts_with("--exec=")
-        {
+            || low.starts_with("--git-dir=")
+            || low.starts_with("--work-tree=")
+            || (low == "--work-tree" && sub != "rev-parse")
+            || (low == "--git-dir" && sub != "rev-parse");
+        if blocked_global {
             return Err(format!("ERROR: git flag `{arg}` is blocked in read-only mode"));
         }
     }
@@ -702,6 +837,7 @@ fn validate_readonly_git_args(sub: &str, rest: &[String]) -> Result<(), String> 
                 }
                 continue;
             }
+            // IMPORTANT: `-l` on `git branch` is `--create-reflog` (mutating!), NOT `--list`!
             let ok = matches!(
                 arg.as_str(),
                 "-a" | "--all"
@@ -710,7 +846,6 @@ fn validate_readonly_git_args(sub: &str, rest: &[String]) -> Result<(), String> 
                     | "-v"
                     | "-vv"
                     | "--verbose"
-                    | "-l"
                     | "--list"
                     | "--show-current"
                     | "--no-color"
@@ -734,7 +869,7 @@ fn validate_readonly_git_args(sub: &str, rest: &[String]) -> Result<(), String> 
                     "ERROR: mutating or disallowed `git branch` flag `{arg}` blocked in read-only mode"
                 ));
             }
-            if matches!(arg.as_str(), "-l" | "--list") {
+            if arg == "--list" {
                 list_mode = true;
             }
             if matches!(
@@ -821,9 +956,19 @@ fn run_git_query(q: &SearchQuery, cwd: &Path) -> String {
         return msg;
     }
     let out = Command::new("git")
+        .arg("--no-pager")
         .arg("-C")
         .arg(cwd)
-        .args(["-c", "core.fsmonitor=false", "-c", "diff.external="])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "diff.textconv=",
+            "-c",
+            "core.hooksPath=",
+        ])
         .args(&parts)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -892,6 +1037,7 @@ pub fn run_batch_search_with_stats(
         .clamp(1000, 32_000);
     let capped: Vec<&SearchQuery> = queries.iter().take(20).collect();
 
+    let mut walk_cache = WalkCache::new(cwd);
     let mut outline_cache: HashMap<PathBuf, Option<FileOutline>> = HashMap::new();
     let mut full_out = String::new();
     let mut has_code = false;
@@ -912,16 +1058,16 @@ pub fn run_batch_search_with_stats(
             "text" | "regex" | "symbol" => {
                 has_code = true;
                 rg_avoided += 1;
-                run_grep_query(q, cwd, &mut outline_cache)
+                run_grep_query(q, cwd, &mut walk_cache, &mut outline_cache)
             }
             "glob" | "fuzzy" => {
                 has_code = true;
-                run_glob_or_fuzzy(q, cwd)
+                run_glob_or_fuzzy(q, cwd, &mut walk_cache)
             }
             "related" => {
                 has_code = true;
                 rg_avoided += 1;
-                run_related_query(q, cwd)
+                run_related_query(q, cwd, &mut walk_cache)
             }
             "git" => {
                 has_code = true;
@@ -956,16 +1102,19 @@ pub fn run_batch_search_with_stats(
     );
 
     if record_stats {
-        record_event(&StatEvent {
-            ts: unix_now_secs(),
-            tool: "batch_search".into(),
-            calls: 1,
-            logical_ops: capped.len().max(1) as u64,
-            spilled_bytes: spilled_bytes as u64,
-            cross_domain_batches: cross_domain,
-            rg_spawns_avoided: rg_avoided,
-            ..Default::default()
-        });
+        record_event_if(
+            cfg.stats_tracking,
+            &StatEvent {
+                ts: unix_now_secs(),
+                tool: "batch_search".into(),
+                calls: 1,
+                logical_ops: capped.len().max(1) as u64,
+                spilled_bytes: spilled_bytes as u64,
+                cross_domain_batches: cross_domain,
+                rg_spawns_avoided: rg_avoided,
+                ..Default::default()
+            },
+        );
     }
 
     BatchSearchResult {

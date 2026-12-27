@@ -1,22 +1,26 @@
 use crate::config::Config;
 use crate::outliners::{
-    detect_lang, format_outline, is_lsl_or_slua, outline_file, outline_text,
+    detect_lang, format_outline, is_lsl_or_slua, outline_text, FileOutline,
 };
 use crate::paths::{
     enforce_inline_cap, estimate_tokens, normalize_slashes, read_text_safe, unix_now_secs,
     SafeTextRead, DEFAULT_MAX_FILE_BYTES,
 };
-use crate::stats::{record_event, StatEvent};
+use crate::stats::{record_event_if, StatEvent};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineRangeReq {
     pub path: String,
-    pub start: usize,
-    pub end: usize,
+    #[serde(default)]
+    pub start: Option<usize>,
+    #[serde(default)]
+    pub end: Option<usize>,
+    #[serde(default, alias = "tailLines")]
+    pub tail: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +30,12 @@ pub struct SliceRequest {
     pub outlines: Vec<String>,
     pub pad_lines: usize,
     pub max_bytes: Option<usize>,
+}
+
+enum RangeEntry {
+    Span(usize, usize, Option<String>),
+    OpenEnd(usize),
+    Tail(usize),
 }
 
 fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
@@ -55,6 +65,27 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     merged
 }
 
+fn read_cached_file(
+    cache: &mut HashMap<PathBuf, Result<(String, usize), String>>,
+    full: &Path,
+    disp: &str,
+) -> Result<(String, usize), String> {
+    if let Some(hit) = cache.get(full) {
+        return hit.clone();
+    }
+    let res = match read_text_safe(full, DEFAULT_MAX_FILE_BYTES) {
+        SafeTextRead::Ok { text, byte_len } => Ok((text, byte_len)),
+        SafeTextRead::TooLarge(sz) => Err(format!(
+            "{disp}: skipped ({:.1} MB > 2 MB cap)",
+            sz as f64 / (1024.0 * 1024.0)
+        )),
+        SafeTextRead::Binary => Err(format!("{disp}: skipped (binary file)")),
+        SafeTextRead::Err(e) => Err(e),
+    };
+    cache.insert(full.to_path_buf(), res.clone());
+    res
+}
+
 pub struct ReadSlicesResult {
     pub text: String,
 }
@@ -67,11 +98,13 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
         .clamp(1000, 32_000);
     let pad = req.pad_lines.min(12);
 
-    let mut per_file_ranges: BTreeMap<String, Vec<(usize, usize, Option<String>)>> = BTreeMap::new();
+    let mut per_file_ranges: BTreeMap<String, Vec<RangeEntry>> = BTreeMap::new();
+    let mut file_cache: HashMap<PathBuf, Result<(String, usize), String>> = HashMap::new();
+    let mut outline_cache: HashMap<PathBuf, FileOutline> = HashMap::new();
     let mut errors: Vec<String> = Vec::new();
     let mut logical_ops = 0usize;
 
-    // 1. Parse `path::sym1,sym2` symbol shorthand requests
+    // 1. Parse `path::sym1,sym2` symbol shorthand requests (caching file bytes for Step 3)
     for spec in &req.symbols {
         let trimmed = spec.trim();
         let Some((path_part, syms_part)) = trimmed.split_once("::") else {
@@ -82,11 +115,20 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
         };
         let disp = normalize_slashes(path_part.trim());
         let full = resolve_path(cwd, path_part);
-        let fo = match outline_file(&full, &disp) {
-            Ok(o) => o,
-            Err(e) => {
-                errors.push(e);
-                continue;
+        let fo = if let Some(cached_fo) = outline_cache.get(&full) {
+            cached_fo.clone()
+        } else {
+            match read_cached_file(&mut file_cache, &full, &disp) {
+                Ok((text, byte_len)) => {
+                    let lang = detect_lang(&full);
+                    let built = outline_text(&disp, lang, &text, byte_len);
+                    outline_cache.insert(full.clone(), built.clone());
+                    built
+                }
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
             }
         };
         for sym_q in syms_part.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -112,7 +154,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
                 per_file_ranges
                     .entry(disp.clone())
                     .or_default()
-                    .push((s, e, Some(sym.name.clone())));
+                    .push(RangeEntry::Span(s, e, Some(sym.name.clone())));
             } else {
                 let avail: Vec<&str> = fo.symbols.iter().take(10).map(|s| s.name.as_str()).collect();
                 errors.push(format!(
@@ -123,16 +165,33 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
         }
     }
 
-    // 2. Add explicit line range requests
+    // 2. Add explicit line range / tail requests
     for lr in &req.line_ranges {
         logical_ops += 1;
         let disp = normalize_slashes(lr.path.trim());
-        let s = lr.start.max(1).saturating_sub(pad).max(1);
-        let e = lr.end.max(lr.start.max(1)).saturating_add(pad);
-        per_file_ranges
-            .entry(disp)
-            .or_default()
-            .push((s, e, None));
+        if let Some(tail_n) = lr.tail {
+            per_file_ranges
+                .entry(disp)
+                .or_default()
+                .push(RangeEntry::Tail(tail_n.clamp(1, 500)));
+        } else {
+            let s = lr.start.unwrap_or(1).max(1).saturating_sub(pad).max(1);
+            match lr.end {
+                Some(e_raw) => {
+                    let e = e_raw.max(s).saturating_add(pad);
+                    per_file_ranges
+                        .entry(disp)
+                        .or_default()
+                        .push(RangeEntry::Span(s, e, None));
+                }
+                None => {
+                    per_file_ranges
+                        .entry(disp)
+                        .or_default()
+                        .push(RangeEntry::OpenEnd(s));
+                }
+            }
+        }
     }
 
     let mut full_out = String::new();
@@ -141,12 +200,12 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
     let mut lsl_raw_bytes = 0usize;
     let mut lsl_out_bytes = 0usize;
 
-    // 3. Emit merged slices per file
+    // 3. Emit merged slices per file (reusing cached bytes from Step 1)
     for (disp, entries) in per_file_ranges {
         let full = resolve_path(cwd, &disp);
         let lang = detect_lang(&full);
-        match read_text_safe(&full, DEFAULT_MAX_FILE_BYTES) {
-            SafeTextRead::Ok { text, byte_len } => {
+        match read_cached_file(&mut file_cache, &full, &disp) {
+            Ok((text, byte_len)) => {
                 if seen_files.insert(disp.clone()) {
                     raw_bytes += byte_len;
                     if is_lsl_or_slua(lang) {
@@ -155,14 +214,26 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
                 }
                 let lines: Vec<&str> = text.lines().collect();
                 let total = lines.len();
-                let labels: Vec<String> = entries
-                    .iter()
-                    .filter_map(|(_, _, lbl)| lbl.clone())
-                    .collect();
-                let raw_ranges: Vec<(usize, usize)> = entries
-                    .into_iter()
-                    .map(|(s, e, _)| (s.min(total.max(1)), e.min(total.max(1))))
-                    .collect();
+                let mut labels: Vec<String> = Vec::new();
+                let mut raw_ranges: Vec<(usize, usize)> = Vec::new();
+
+                for ent in entries {
+                    match ent {
+                        RangeEntry::Span(s, e, lbl) => {
+                            if let Some(l) = lbl {
+                                labels.push(l);
+                            }
+                            raw_ranges.push((s.min(total.max(1)), e.min(total.max(1))));
+                        }
+                        RangeEntry::OpenEnd(s) => {
+                            raw_ranges.push((s.min(total.max(1)), total.max(1)));
+                        }
+                        RangeEntry::Tail(n) => {
+                            let start_l = total.saturating_sub(n).saturating_add(1).max(1);
+                            raw_ranges.push((start_l, total.max(1)));
+                        }
+                    }
+                }
                 let merged = merge_ranges(raw_ranges);
 
                 let lbl_str = if labels.is_empty() {
@@ -186,14 +257,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
                 }
                 full_out.push_str(&block);
             }
-            SafeTextRead::TooLarge(sz) => {
-                errors.push(format!(
-                    "{disp}: skipped ({:.1} MB > 2 MB cap)",
-                    sz as f64 / (1024.0 * 1024.0)
-                ));
-            }
-            SafeTextRead::Binary => errors.push(format!("{disp}: skipped (binary file)")),
-            SafeTextRead::Err(e) => errors.push(e),
+            Err(e) => errors.push(e),
         }
     }
 
@@ -203,28 +267,25 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
         let disp = normalize_slashes(raw_p.trim());
         let full = resolve_path(cwd, raw_p);
         let lang = detect_lang(&full);
-        match read_text_safe(&full, DEFAULT_MAX_FILE_BYTES) {
-            SafeTextRead::Ok { text, byte_len } => {
+        match read_cached_file(&mut file_cache, &full, &disp) {
+            Ok((text, byte_len)) => {
                 if seen_files.insert(disp.clone()) {
                     raw_bytes += byte_len;
                     if is_lsl_or_slua(lang) {
                         lsl_raw_bytes += byte_len;
                     }
                 }
-                let fo = outline_text(&disp, lang, &text, byte_len);
-                let formatted = format_outline(&fo, "outline");
+                let fo = outline_cache
+                    .entry(full)
+                    .or_insert_with(|| outline_text(&disp, lang, &text, byte_len));
+                let formatted = format_outline(fo, "outline");
                 if is_lsl_or_slua(lang) {
                     lsl_out_bytes += formatted.len();
                 }
                 full_out.push_str(&formatted);
                 full_out.push('\n');
             }
-            SafeTextRead::TooLarge(sz) => errors.push(format!(
-                "{disp}: skipped ({:.1} MB > 2 MB cap)",
-                sz as f64 / (1024.0 * 1024.0)
-            )),
-            SafeTextRead::Binary => errors.push(format!("{disp}: skipped (binary file)")),
-            SafeTextRead::Err(e) => errors.push(e),
+            Err(e) => errors.push(e),
         }
     }
 
@@ -240,7 +301,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
         enforce_inline_cap("read_slices", &full_out, max_bytes, cfg.enable_spill);
     let returned_bytes = inline.len();
     let saved_bytes = raw_bytes.saturating_sub(returned_bytes);
-    let lsl_saved_bytes = lsl_raw_bytes.saturating_sub(lsl_out_bytes);
+    let lsl_saved_bytes = lsl_raw_bytes.saturating_sub(lsl_out_bytes).min(saved_bytes);
     let saved_pct = if raw_bytes == 0 {
         0.0
     } else {
@@ -255,16 +316,19 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
         saved_pct
     );
 
-    record_event(&StatEvent {
-        ts: unix_now_secs(),
-        tool: "read_slices".into(),
-        calls: 1,
-        logical_ops: logical_ops.max(1) as u64,
-        saved_bytes: saved_bytes as u64,
-        spilled_bytes: spilled_bytes as u64,
-        lsl_saved_bytes: lsl_saved_bytes as u64,
-        ..Default::default()
-    });
+    record_event_if(
+        cfg.stats_tracking,
+        &StatEvent {
+            ts: unix_now_secs(),
+            tool: "read_slices".into(),
+            calls: 1,
+            logical_ops: logical_ops.max(1) as u64,
+            saved_bytes: saved_bytes as u64,
+            spilled_bytes: spilled_bytes as u64,
+            lsl_saved_bytes: lsl_saved_bytes as u64,
+            ..Default::default()
+        },
+    );
 
     ReadSlicesResult {
         text: format!("{inline}{footer}"),

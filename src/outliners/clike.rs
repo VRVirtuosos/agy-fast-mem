@@ -94,6 +94,62 @@ fn cpp_fn_re() -> &'static Regex {
     })
 }
 
+fn cs_java_type_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:(?:public|private|protected|internal|static|final|abstract|sealed|partial|readonly|ref)\s+)*(namespace|class|interface|struct|enum|record)\s+([A-Za-z_][A-Za-z0-9_.]*)")
+            .expect("valid cs/java type regex")
+    })
+}
+
+fn cs_java_method_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|async|synchronized|extern|new)\s+)+(?:[A-Za-z_][A-Za-z0-9_<>,\[\]?.:\s]*\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(")
+            .expect("valid cs/java method regex")
+    })
+}
+
+fn kt_type_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:(?:public|private|protected|internal|open|abstract|sealed|data|inner|value|enum|annotation|companion)\s+)*(class|interface|object)\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("valid kt type regex")
+    })
+}
+
+fn kt_fn_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:(?:public|private|protected|internal|open|override|suspend|inline|operator|infix|tailrec|external)\s+)*fun\s+(?:<[^>]*>\s*)?(?:[A-Za-z0-9_<>?.,\s]+\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+            .expect("valid kt fn regex")
+    })
+}
+
+fn php_type_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:(?:abstract|final|readonly)\s+)*(namespace|class|interface|trait|enum)\s+([A-Za-z_][A-Za-z0-9_\\]*)")
+            .expect("valid php type regex")
+    })
+}
+
+fn php_fn_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:(?:public|private|protected|static|final|abstract)\s+)*function\s+&?\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+            .expect("valid php fn regex")
+    })
+}
+
+fn proto_decl_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(message|service|enum|oneof|rpc)\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("valid proto regex")
+    })
+}
+
 /// Checks if `chars[i]` starts a strict character literal (`'x'`, `'\''`, `'\n'`, `'\x7f'`, `'\u{1f600}'`)
 /// WITHOUT misidentifying Rust lifetimes (`'a`, `'static`). Returns the index after the closing `'`.
 pub fn match_char_literal(chars: &[char], i: usize) -> Option<usize> {
@@ -168,10 +224,11 @@ fn brace_delta_line(
     in_block: &mut bool,
     raw_hashes: &mut Option<usize>,
 ) -> (i32, i32) {
-    let allow_single = matches!(lang, "js" | "ts");
+    let allow_single = matches!(lang, "js" | "ts" | "php");
     let allow_bt = matches!(lang, "js" | "ts" | "go");
     let is_rust = lang == "rs";
-    let allow_char_lit = matches!(lang, "rs" | "go" | "c" | "cpp");
+    let allow_char_lit = matches!(lang, "rs" | "go" | "c" | "cpp" | "cs" | "java" | "kt");
+    let allow_hash_comment = lang == "php";
     let chars: Vec<char> = line.chars().collect();
     let mut opens = 0i32;
     let mut closes = 0i32;
@@ -221,6 +278,9 @@ fn brace_delta_line(
         }
 
         if c == '/' && next == Some('/') {
+            break;
+        }
+        if allow_hash_comment && c == '#' {
             break;
         }
         if c == '/' && next == Some('*') {
@@ -499,6 +559,79 @@ pub fn outline_clike(lang: &str, lines: &[&str]) -> Vec<Symbol> {
                                 false,
                             ));
                         }
+                    }
+                }
+                "cs" | "java" if depth <= 2 && !trimmed.ends_with(';') => {
+                    if let Some(cap) = cs_java_type_re().captures(trimmed) {
+                        matched = Some((
+                            cap[1].to_string(),
+                            cap[2].to_string(),
+                            clean_sig(trimmed),
+                            opens > closes,
+                            opens == 0,
+                        ));
+                    } else if let Some(cap) = cs_java_method_re().captures(trimmed) {
+                        let nm = &cap[1];
+                        if !matches!(nm, "if" | "for" | "while" | "switch" | "catch" | "else" | "new") {
+                            matched = Some((
+                                "method".into(),
+                                nm.to_string(),
+                                clean_sig(trimmed),
+                                opens > closes,
+                                opens == 0,
+                            ));
+                        }
+                    }
+                }
+                "kt" if depth <= 2 => {
+                    if let Some(cap) = kt_type_re().captures(trimmed) {
+                        matched = Some((
+                            cap[1].to_string(),
+                            cap[2].to_string(),
+                            clean_sig(trimmed),
+                            opens > closes,
+                            opens == 0 && !trimmed.ends_with(';'),
+                        ));
+                    } else if let Some(cap) = kt_fn_re().captures(trimmed) {
+                        matched = Some((
+                            "fn".into(),
+                            cap[1].to_string(),
+                            clean_sig(trimmed),
+                            opens > closes,
+                            opens == 0 && !trimmed.contains('='),
+                        ));
+                    }
+                }
+                "php" if depth <= 2 && !trimmed.ends_with(';') => {
+                    if let Some(cap) = php_type_re().captures(trimmed) {
+                        matched = Some((
+                            cap[1].to_string(),
+                            cap[2].to_string(),
+                            clean_sig(trimmed),
+                            opens > closes,
+                            opens == 0,
+                        ));
+                    } else if let Some(cap) = php_fn_re().captures(trimmed) {
+                        matched = Some((
+                            "fn".into(),
+                            cap[1].to_string(),
+                            clean_sig(trimmed),
+                            opens > closes,
+                            opens == 0,
+                        ));
+                    }
+                }
+                "proto" if depth <= 2 => {
+                    if let Some(cap) = proto_decl_re().captures(trimmed) {
+                        let k = cap[1].to_string();
+                        let nm = cap[2].to_string();
+                        matched = Some((
+                            k.clone(),
+                            nm,
+                            clean_sig(trimmed),
+                            opens > closes,
+                            opens == 0 && k != "rpc" && !trimmed.ends_with(';'),
+                        ));
                     }
                 }
                 _ => {}

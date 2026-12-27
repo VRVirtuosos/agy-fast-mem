@@ -879,3 +879,278 @@ fn checks_multiline_behavior() {
     assert_eq!(sc_hit, 1, "out={sc_hit_out}");
     assert!(sc_hit_out.contains("src/oops.txt"), "out={sc_hit_out}");
 }
+
+#[test]
+fn v1_2_redteam_security_bugs_optimizations_and_24_languages() {
+    let sb = Sandbox::new("v12");
+    let ws = &sb.project_dir;
+    let _ = run_bin(&sb, &["install", "--skip-doctor"], None);
+    let _ = run_bin(&sb, &["init", ws.to_str().unwrap()], None);
+
+    // 1. Oversized Content-Length (>16 MiB) on MCP stdio returns -32700 and exits cleanly (no OOM/desync)
+    {
+        let mut child = Command::new(bin_path())
+            .arg("mcp")
+            .current_dir(ws)
+            .env("GEMINI_HOME", &sb.gemini_home)
+            .env("ANTIGRAVITY_MEMORY_HOME", &sb.mem_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mcp oversize");
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        write!(stdin, "Content-Length: 999999999\r\n\r\n").unwrap();
+        stdin.flush().unwrap();
+        let resp = read_framed_mcp(&mut reader);
+        assert_eq!(resp["error"]["code"].as_i64(), Some(-32700), "resp={resp}");
+        drop(stdin);
+        let status = child.wait().expect("wait mcp oversize");
+        assert!(status.success(), "mcp should exit cleanly on fatal oversize");
+    }
+
+    // 2. PreToolUse secret-guard catches synthetic secrets in apply_edits `new` AND `replace` aliases
+    let synth_secret = format!("ghp_{}", "z".repeat(36));
+    for alias_key in ["new", "replace"] {
+        let hook_payload = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": {
+                "name": "mcp_agy-fast-mem_fm_apply_edits",
+                "args": {
+                    "cwd": ws.to_string_lossy(),
+                    "edits": [{
+                        "path": ".agents/memory/gotchas.md",
+                        "hunks": [{ "old": "placeholder", alias_key: format!("token = {synth_secret}") }]
+                    }]
+                }
+            }
+        })
+        .to_string();
+        let (hc, h_out, h_err) = run_bin(&sb, &["hook", "secret-guard"], Some(&hook_payload));
+        assert_eq!(hc, 0, "hook stderr={h_err}");
+        let h_val: Value = serde_json::from_str(h_out.trim()).expect("hook json");
+        assert_eq!(
+            h_val["decision"].as_str(),
+            Some("deny"),
+            "alias `{alias_key}` bypassed secret-guard! out={h_out}"
+        );
+    }
+
+    // 3. apply_edits write-boundary, path traversal, Windows reserved device, & NTFS ADS guards
+    let outside_mem = sb.root.join("outside").join(".agents").join("memory");
+    fs::create_dir_all(&outside_mem).unwrap();
+    let bad_paths = [
+        outside_mem.join("pwn.md").to_string_lossy().to_string(),
+        "newdir/../../escape.txt".to_string(),
+        "CON".to_string(),
+        "src/file.txt:ads".to_string(),
+    ];
+    for bp in &bad_paths {
+        let ed_args = json!({
+            "cwd": ws.to_string_lossy(),
+            "edits": [{ "path": bp, "create": "blocked\n" }]
+        })
+        .to_string();
+        let (ec, e_out, _) = run_bin(&sb, &["--cli", "edit", &ed_args], None);
+        assert_ne!(ec, 0, "unsafe path `{bp}` should have been blocked! out={e_out}");
+    }
+    assert!(!outside_mem.join("pwn.md").exists());
+
+    // 4. Hardened read-only git guard: blocks `branch -l`, `--no-index`, `--contents=`, `--exclude-from=`,
+    //    while allowing read-only `rev-parse --git-dir`
+    let git_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "queries": [
+            { "type": "git", "pattern": "branch -l evil" },
+            { "type": "git", "pattern": "diff --no-index a b" },
+            { "type": "git", "pattern": "blame --contents=a b" },
+            { "type": "git", "pattern": "ls-files --exclude-from=a" },
+            { "type": "git", "pattern": "rev-parse --git-dir" }
+        ]
+    })
+    .to_string();
+    let (gc, g_out, g_err) = run_bin(&sb, &["--cli", "search", &git_args], None);
+    assert_eq!(gc, 0, "stderr={g_err}");
+    assert_eq!(
+        g_out.matches("blocked").count(),
+        4,
+        "expected exactly 4 blocked git queries (rev-parse --git-dir allowed): {g_out}"
+    );
+
+    // 5. resolve_memory_file refuses arbitrary file outside memory stores
+    let outside_doc = sb.root.join("outside_secret.md");
+    fs::write(&outside_doc, "# Secret\nDo not read via memory_ops.\n").unwrap();
+    let mem_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "ops": [{ "action": "outline", "file": outside_doc.to_string_lossy() }]
+    })
+    .to_string();
+    let (_, m_out, _) = run_bin(&sb, &["--cli", "memory", &mem_args], None);
+    assert!(
+        !m_out.contains("# Secret"),
+        "resolve_memory_file leaked file outside memory stores: {m_out}"
+    );
+
+    // 6. SLua elseif + [[...]] long string + single-line Luau `= if ... then ... else ...`
+    fs::create_dir_all(ws.join("scripts")).unwrap();
+    fs::write(
+        ws.join("scripts").join("complex.slua"),
+        "local function classify(v: number): string\n    local doc = [[\n        end\n        local function fakeInsideLongString()\n    ]]\n    local label = if v > 0 then 'pos' else 'nonpos'\n    if v > 10 then\n        return 'big:' .. label .. doc\n    elseif v > 0 then\n        return 'small:' .. label\n    else\n        return 'zero'\n    end\nend\n\nlocal function afterComplex()\n    return 42\nend\n",
+    )
+    .unwrap();
+
+    // 7. LSL multi-line string literal & multi-line function signature (zero false brace warnings!)
+    fs::write(
+        ws.join("scripts").join("multiline.lsl"),
+        "// @version 1.0.0\nstring\nbuildLine(\n    string a,\n    string b\n)\n{\n    string multi = \"line1 {\nstill in string }\nline3\";\n    return a + multi + b;\n}\n\ndefault\n{\n    state_entry()\n    {\n        llOwnerSay(buildLine(\"x\", \"y\"));\n    }\n}\n",
+    )
+    .unwrap();
+
+    let ol_lsl_slua = json!({
+        "cwd": ws.to_string_lossy(),
+        "paths": ["scripts/complex.slua", "scripts/multiline.lsl"],
+        "mode": "outline"
+    })
+    .to_string();
+    let (oc1, o1_out, o1_err) = run_bin(&sb, &["--cli", "outline", &ol_lsl_slua], None);
+    assert_eq!(oc1, 0, "stderr={o1_err}\nout={o1_out}");
+    assert!(o1_out.contains("L1   -L14   [fn] classify"), "SLua elseif/long-string corrupted end line: {o1_out}");
+    assert!(o1_out.contains("[fn] afterComplex"), "SLua missed function after classify: {o1_out}");
+    assert!(o1_out.contains("[fn] buildLine"), "LSL multi-line fn missing: {o1_out}");
+    assert!(!o1_out.contains("unbalanced"), "LSL multi-line string caused false brace warning: {o1_out}");
+
+    // Verify apply_edits sanity check on LSL multi-line string also emits zero SANITY WARN
+    let lsl_edit = json!({
+        "cwd": ws.to_string_lossy(),
+        "edits": [{
+            "path": "scripts/multiline.lsl",
+            "hunks": [{ "target": "buildLine(\"x\", \"y\")", "replacement": "buildLine(\"a\", \"b\")" }]
+        }]
+    })
+    .to_string();
+    let (le_c, le_out, le_err) = run_bin(&sb, &["--cli", "edit", &lsl_edit], None);
+    assert_eq!(le_c, 0, "stderr={le_err}\nout={le_out}");
+    assert!(!le_out.contains("SANITY WARN"), "LSL multi-line string triggered false sanity warn: {le_out}");
+
+    // 8. Multi-hunk apply_edits across distant lines emits BOTH `@@` diff hunks
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let mut long_lines = String::new();
+    for i in 1..=80 {
+        long_lines.push_str(&format!("line_{i:02} = value_{i:02}\n"));
+    }
+    fs::write(ws.join("src").join("long.txt"), &long_lines).unwrap();
+    let mh_edit = json!({
+        "cwd": ws.to_string_lossy(),
+        "edits": [{
+            "path": "src/long.txt",
+            "hunks": [
+                { "target": "line_02 = value_02", "replacement": "line_02 = UPDATED_TOP" },
+                { "target": "line_78 = value_78", "replacement": "line_78 = UPDATED_BOTTOM" }
+            ]
+        }]
+    })
+    .to_string();
+    let (mhc, mh_out, mh_err) = run_bin(&sb, &["--cli", "edit", &mh_edit], None);
+    assert_eq!(mhc, 0, "stderr={mh_err}\nout={mh_out}");
+    assert!(mh_out.matches("@@").count() >= 2, "both distant hunks must appear in diff: {mh_out}");
+    assert!(mh_out.contains("UPDATED_TOP") && mh_out.contains("UPDATED_BOTTOM"), "out={mh_out}");
+
+    // 9. batch_search `contextLines: 1` and `exclude: "**/ignored/**"`
+    fs::create_dir_all(ws.join("src").join("ignored")).unwrap();
+    fs::write(ws.join("src").join("ignored").join("skip.txt"), "NEEDLE_V12\n").unwrap();
+    fs::write(
+        ws.join("src").join("keep.txt"),
+        "before_ctx_line\nNEEDLE_V12\nafter_ctx_line\n",
+    )
+    .unwrap();
+    let ctx_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "queries": [{
+            "type": "text",
+            "pattern": "NEEDLE_V12",
+            "contextLines": 1,
+            "exclude": "**/ignored/**"
+        }]
+    })
+    .to_string();
+    let (cc, c_out, c_err) = run_bin(&sb, &["--cli", "search", &ctx_args], None);
+    assert_eq!(cc, 0, "stderr={c_err}\nout={c_out}");
+    assert!(c_out.contains("src/keep.txt"), "out={c_out}");
+    assert!(c_out.contains("before_ctx_line") && c_out.contains("after_ctx_line"), "contextLines missing: {c_out}");
+    assert!(!c_out.contains("ignored/skip.txt"), "exclude glob failed: {c_out}");
+
+    // 10. read_slices `tail: 3`
+    let tail_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "lineRanges": [{ "path": "src/long.txt", "tail": 3 }]
+    })
+    .to_string();
+    let (tc, t_out, t_err) = run_bin(&sb, &["--cli", "slice", &tail_args], None);
+    assert_eq!(tc, 0, "stderr={t_err}\nout={t_out}");
+    assert!(t_out.contains("line_78 = UPDATED_BOTTOM") && t_out.contains("line_80 = value_80"), "tail failed: {t_out}");
+    assert!(!t_out.contains("line_01"), "tail should only return last 3 lines: {t_out}");
+
+    // 11. clean-cache --dry-run succeeds cleanly without deleting memories
+    let (clc, cl_out, cl_err) = run_bin(&sb, &["clean-cache", "--dry-run"], None);
+    assert_eq!(clc, 0, "stderr={cl_err}\nout={cl_out}");
+    assert!(cl_out.contains("DRY RUN"), "out={cl_out}");
+    assert!(ws.join(".agents").join("memory").join("INDEX.md").is_file());
+
+    // 12. 6 new languages (C#, Java, Kotlin, PHP, Ruby with postfix-if, Protobuf)
+    fs::create_dir_all(ws.join("langs")).unwrap();
+    fs::write(
+        ws.join("langs").join("Service.cs"),
+        "namespace Demo {\n    public class OrderService {\n        public int ComputeTotal(int x) {\n            return x * 2;\n        }\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("langs").join("Greeter.java"),
+        "public class Greeter {\n    public String greet(String name) {\n        return \"Hi \" + name;\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("langs").join("Worker.kt"),
+        "class Worker {\n    suspend fun processBatch(count: Int): Int {\n        return count + 1\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("langs").join("api.php"),
+        "<?php\n# hash comment with {\nclass ApiController {\n    public function handleRequest($req) {\n        return 'ok {';\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("langs").join("billing.rb"),
+        "module Billing\n  class Invoice\n    def calculate(amount)\n      return 0 if amount.nil?\n      amount * 2\n    end\n\n    def next_method\n      true\n    end\n  end\nend\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("langs").join("events.proto"),
+        "syntax = \"proto3\";\nmessage OrderEvent {\n  string id = 1;\n}\nservice OrderApi {\n  rpc CreateOrder (OrderEvent) returns (OrderEvent);\n}\n",
+    )
+    .unwrap();
+
+    let ol_new = json!({
+        "cwd": ws.to_string_lossy(),
+        "paths": [
+            "langs/Service.cs",
+            "langs/Greeter.java",
+            "langs/Worker.kt",
+            "langs/api.php",
+            "langs/billing.rb",
+            "langs/events.proto"
+        ],
+        "mode": "outline"
+    })
+    .to_string();
+    let (nlc, nl_out, nl_err) = run_bin(&sb, &["--cli", "outline", &ol_new], None);
+    assert_eq!(nlc, 0, "stderr={nl_err}\nout={nl_out}");
+    assert!(nl_out.contains("OrderService") && nl_out.contains("ComputeTotal"), "C# outline: {nl_out}");
+    assert!(nl_out.contains("Greeter") && nl_out.contains("greet"), "Java outline: {nl_out}");
+    assert!(nl_out.contains("Worker") && nl_out.contains("processBatch"), "Kotlin outline: {nl_out}");
+    assert!(nl_out.contains("ApiController") && nl_out.contains("handleRequest"), "PHP outline: {nl_out}");
+    assert!(nl_out.contains("L3   -L6    [fn] calculate"), "Ruby postfix-if corrupted end line: {nl_out}");
+    assert!(nl_out.contains("[fn] next_method"), "Ruby next_method missing: {nl_out}");
+    assert!(nl_out.contains("OrderEvent") && nl_out.contains("OrderApi"), "Proto outline: {nl_out}");
+}

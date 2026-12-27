@@ -185,7 +185,11 @@ fn scan_staged_diff(repo_dir: &Path, exclude_tests: bool) -> Result<Vec<ScanFind
 
     for raw in diff.lines() {
         if let Some(rest) = raw.strip_prefix("+++ b/") {
-            cur_file = rest.trim().to_string();
+            cur_file = rest.trim().trim_matches('"').to_string();
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix("+++ \"b/") {
+            cur_file = rest.trim().trim_end_matches('"').to_string();
             continue;
         }
         if raw.starts_with("@@ ") {
