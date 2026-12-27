@@ -1,23 +1,41 @@
 # agy-fast-mem
 
-**Unified single-binary Rust MCP, hooks, and CLI engine for Google Antigravity** (Windows, macOS, Linux) — combining **in-process `ripgrep` code acceleration**, **first-class Second Life LSL & SLua/Luau + 18-language outlining**, **atomic CRLF-safe editing**, and **plain-Markdown cross-session AI memory** in one self-contained binary with **zero Node.js or Python dependencies**.
+**Unified single-binary Rust MCP, hooks, and CLI engine for Google Antigravity** (Windows, macOS, Linux) — a **ground-up Rust rewrite of the excellent [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast)** project combined with **our own plain-Markdown cross-session AI memory layer** in one self-contained ~2.1 MB binary with **zero Node.js, Python, or external `rg` dependencies**.
 
-> Want **memory only** without code MCP tools? See the standalone companion [`VRVirtuosos/agy-mem`](https://github.com/VRVirtuosos/agy-mem) (100% identical `~/.gemini/memory/` and `.agents/memory/` Markdown store format). See [CHANGELOG.md](CHANGELOG.md) for full plain-English release notes.
+> **Built on the shoulders of [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast):** Credit and huge appreciation to [inkwhite](https://github.com/INK-Q) and the original MIT-licensed **`agy-fast`** project for pioneering Antigravity batched MCP code tooling (`batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`) and fast `SessionStart` snapshots. **`agy-fast-mem`** recodes those code-acceleration concepts natively in Rust for dramatically lower latency, zero runtime dependencies, and Windows-first stability — and fuses them with a complete cross-session AI memory layer (also available standalone without code tools in [`VRVirtuosos/agy-mem`](https://github.com/VRVirtuosos/agy-mem)). See [CHANGELOG.md](CHANGELOG.md) for full plain-English release notes.
 
 ---
 
-## Why One Unified Rust Binary?
+## Detailed Gains & New Features Over Original `INK-Q/agy-fast`
 
-| Capability | Separate Plugins (Node Code MCP + Memory) | `agy-fast-mem` (Unified Rust) |
-| :--- | :---: | :---: |
-| **Runtime Dependencies** | Node.js 20+ + external `rg` binary | **None** — 1 binary (~3 MB, ~6–10 MB RAM) |
-| **`SessionStart` Hook** *(every chat & subagent)* | 2 spawns (~150–210 ms combined) | **1 parallel Rust spawn (~15–25 ms)** |
-| **Cold `/swarm` Worker `--cli`** | ~140–200 ms Node startup | **~4–8 ms native Rust (20–30× faster)** |
-| **Windows `batch_search`** | Spawns up to `N` `rg.exe` processes | **In-process `ripgrep` crates (`0` spawns) + BM25 memory in 1 call** |
-| **Memory Writes & Stats (`lesson`, `handoff`, `savings`)** | `run_command` + PowerShell (~450 ms) | **Warm `memory_ops` MCP (~3 ms, zero PowerShell, batched)** |
-| **Single Small Memory Reads** | Built-in `read_file` (Tier-1: 6.7 ms) | **Stays on built-in `read_file` (Tier-1: 6.7 ms)** |
-| **Always-On Prompt Budget** *(rules + schemas)* | ~3,200–4,850 est. tokens | **~1,800 est. tokens total** (~530 rules + `<= 5.5 KB` schemas + `0`-tok skill) |
-| **Second Life LSL & SLua/Luau Outlining** | Not supported | **First-class LSL `state.event` / Mono KB + SLua/Luau** |
+### 1. Head-to-Head Comparison: Original `agy-fast` (Node.js) vs. `agy-fast-mem` (Rust + Memory Layer)
+
+| Dimension | Original `INK-Q/agy-fast` *(Node.js)* | `agy-fast-mem` *(Unified Rust + Memory)* | Measured Gain / Advantage |
+| :--- | :--- | :--- | :--- |
+| **Runtime & Footprint** | Requires **Node.js ≥ 20** (~50–80 MB V8 RAM) + optional external `rg` binary | **1 self-contained Rust binary** (~2.1 MB on disk, ~6–10 MB idle RAM, zero external binaries) | **Zero runtime dependencies** & ~6–8× lower idle memory |
+| **Cold CLI / `/swarm` Startup** | ~140–200 ms Node.js ESM boot per invocation | **~4–7 ms native Rust** *(measured **6.9 ms P50** on Windows)* | **20–30× faster** subagent & `/swarm` CLI calls |
+| **`batch_search` Engine** | Spawns external `rg` subprocesses (or falls back to JS walker); code-only | **In-process `ripgrep` crates** (`ignore` + `grep-searcher` + `grep-regex`), directory-pruning `WalkBuilder::filter_entry`, `rayon` multi-core parallelism + **BM25 AI memory** | **0 `rg.exe` spawns**, **~50–100× faster** on repos with nested build trees, plus **cross-domain code + memory** in 1 call |
+| **`SessionStart` Hook** *(every chat & subagent)* | Workspace snapshot only (~100–160 ms Node spawn; requires a 2nd hook if using a memory plugin) | **1 parallel Rust spawn** running workspace snapshot (`<= 700 chars`) + compact Global & Project memory recall simultaneously *(**~49–57 ms P50** on Windows)* | **1 spawn instead of 2** (~3× faster than dual plugins) while loading both git/stack state **and** cross-session memory |
+| **Always-On Prompt Budget** *(rules + eager MCP schemas)* | ~3,243–4,856 est. tokens when paired with a separate memory plugin | **~1,378 est. tokens total** (~542 rules + **3,341 B / ~836 tok** self-documenting 6-tool schemas + **0-tok** bundled on-demand skill) | Saves **~1,865–3,478 tokens per turn/session (−57.5% to −71.6%)** even *after* adding full memory tooling |
+| **Cross-Session AI Memory** | Not included *(requires a separate plugin & shell calls)* | **Built-in Global + Project Markdown memory**, compact wire recall (**−88.0%** vs. full dump), warm **`memory_ops`** MCP tool (1–10 batched ops, **0 PowerShell spawns**), and `PreToolUse` `RegexSet` secret guard | Eliminates repeated re-explaining across chats & `/compact` resets while keeping single small reads on Tier-1 built-in `read_file` (6.7 ms) |
+| **Language & Infra Outliners** | General code languages (JS/TS/Py/Go/Rust/etc.) | **18+ formats**, adding **first-class Second Life LSL** (Mono 64 KiB cap, `state.event`, compact global grouping -> **−88% to −93% tokens**) & **SLua/Luau**, **Express/Fastify REST routes**, `$$`-safe **SQL DDL/RLS**, **HTML landmarks**, **Caddyfile**, **systemd/INI**, **Docker/Make** | **−94.7%** avg tokens on multi-stack codebases & **−88.3% to −93.4%** on LSL/SLua scripts |
+| **Post-Edit Safety (`apply_edits`)** | Atomic edits + optional `verify` command | Adds **`<1 ms` built-in structural sanity checks** (JSON syntax, comment/string-aware brace balance on LSL/JS/TS/Rust/Go/C/C++, memory line-cap/`Links:` validation), UTF-8 BOM + CRLF preservation, NUL-byte binary refusal, `../` & symlink boundary guard, and in-process secret blocking | Catches broken JSON, missing braces, BOM/CRLF corruption, and secret leaks **immediately without a shell round-trip** |
+| **Windows Reliability** | Standard Node process handling; manual overwrite issues if binary/folder locked | **Zombie-free `taskkill /F /T /PID`** timeout cleanup in `run_checks`, **lock-safe live `.exe` → `.exe.old` self-upgrades**, non-destructive `--replace-legacy` backups + **2-second `rollback`**, and persistent MCP **`-32700` parse-error recovery** | Zero orphaned processes, zero OS Error 32 upgrade failures, and instant safe rollback |
+| **Telemetry & Benchmarking** | Static benchmark docs | **Live cumulative ledger** (`~/.gemini/cache/agy-fast-mem/stats.jsonl`) via `agy-fast-mem stats` + **live read-only `agy-fast-mem bench`** on your own workspace | Real measured tokens saved (with dedicated **LSL/SLua** counter), Tier-2 cloud checks avoided, `rg`/PowerShell spawns avoided, and secrets blocked |
+
+### 2. What Our Integrated Memory Layer Adds
+1. **Two-Tier Plain-Markdown Store (`~/.gemini/memory/` + `<workspace>/.agents/memory/`):** 100% human-readable, zero-database Markdown files (`INDEX.md`, `ACTIVE.md` hand-off, focused topic files) that survive `/compact` and new sessions without polluting your git history or `GEMINI.md`.
+2. **Cache-Stable Compact Recall:** `SessionStart` compresses `INDEX.md` and non-IDLE `ACTIVE.md` into a tight wire format (**−88.0%** tokens vs. full dump, **−29.9%** vs. raw Markdown tables) using static `YYYY-MM-DD` dates so LLM KV prompt caches stay hot.
+3. **Warm `memory_ops` MCP Tool (Zero PowerShell):** Batches up to 10 actions (`savings`/`stats`, `outline`, `read_section`, `context`, `search`, `lesson`, `handoff`, `archive`, `check`, `init`) in a single ~3 ms call — avoiding ~300–500 ms Windows PowerShell cold starts per command while keeping single small memory reads on Antigravity's Tier-1 `read_file` (~6.7 ms).
+4. **Cross-Domain `batch_search`:** Combine codebase queries (`text`, `regex`, `symbol`, `glob`, `fuzzy`, `related`, `git`) with Okapi BM25 + fuzzy memory search (`type: "memory"`) in **one tool call**.
+5. **Zero-Leak Secret Protection:** A single-pass compiled `RegexSet` guard runs in both Antigravity's `PreToolUse` hook and inside `apply_edits` / `lesson` / `handoff`, blocking accidental API keys, GitHub PATs, JWTs, PEM private keys, and DB credentials while staying UUID- and `<redacted>`-safe.
+6. **Built-In Lifecycle & Archive Rotation:** One-command `lesson` (auto-dated + duplicate detection), `handoff` (`active`/`idle` + stale warnings), `archive --older-than 90d --dry-run` (moves old bullets to `archive/` while remaining searchable via `--include-archive`), and cross-topic `Links:` integrity linting.
+
+### 3. Ergonomic & Protocol Enhancements (v1.0.1 – v1.0.3)
+- **Self-Documenting Compact Schemas + Serde Aliases:** Every tool description includes concise inner-object key maps (`edits:[...]`, `checks:[...]`, `queries:[...]`, `ops:[...]`) *and* accepts common LLM field shorthand (`old`/`find` → `target`, `new`/`replace` → `replacement`, `cmd` → `command`, `timeout` → `timeoutSec`) to eliminate avoidable schema retries.
+- **Dual-Framing MCP Stdio Server:** Auto-detects both LSP `Content-Length` and NDJSON framing per message, accepts both JSON arrays and stringified-JSON arrays (`vec_or_json_string`), supports `toolSummary`, and recovers cleanly from malformed JSON (`-32700`) without dropping the server connection.
+- **Per-Workspace Excludes (`<workspace>/.agents/agy-fast-mem.toml`):** Exclude frozen or generated trees via `ignore_globs` while keeping active directories 100% searchable.
+- **Strict Antigravity Compliance:** Ships embedded `assets/logo.svg`, full `plugin.json` metadata, lean `rules/AGENTS.md`, and an on-demand `skills/agy-fast-mem/SKILL.md` passing `agy plugin validate --strict` with **0 errors, 0 warnings, and 0 hints**.
 
 ---
 
@@ -147,6 +165,14 @@ ignore_globs = ["generated/**", "frozen/**"]
 - **Two-Phase Atomic Edits:** Preserves CRLF/LF line endings & UTF-8 BOM, refuses binary files (NUL-byte check), blocks `../` & symlink escapes outside `cwd`, runs in-process `RegexSet` secret guarding on memory paths, and performs `<1 ms` post-edit JSON syntax & brace-balance checks.
 - **Windows-Hardened:** Lock-safe self-upgrades (renames running `.exe` → `.old` before replacing) and zombie-free `run_checks` timeout cleanup (`taskkill /F /T /PID`).
 - **Tier-1 Fast-Path Hygiene:** Keeps single small memory reads on built-in `read_file` (`6.7 ms` local allowlist) while batching multi-op searches, edits, checks, and warm memory ops through MCP.
+
+---
+
+## Credits & Acknowledgments
+
+- **[`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast)** by **[inkwhite](https://github.com/INK-Q)** (MIT License) — the original Node.js Google Antigravity accelerator whose batched MCP design (`batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`) and fast `SessionStart` snapshot workflow directly inspired this Rust rewrite.
+- **[BurntSushi / `ripgrep`](https://github.com/BurntSushi/ripgrep)** (`ignore`, `grep-searcher`, `grep-regex`) and **[`rayon`](https://github.com/rayon-rs/rayon)** — powering zero-spawn parallel in-process code search and outlining.
+- **[`VRVirtuosos/agy-mem`](https://github.com/VRVirtuosos/agy-mem)** — our standalone companion binary for users who want only the plain-Markdown AI memory layer without code MCP tools.
 
 ---
 
