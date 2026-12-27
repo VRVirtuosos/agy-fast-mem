@@ -4,6 +4,9 @@
 
 > **Built on the shoulders of [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast):** Credit and huge appreciation to [inkwhite](https://github.com/INK-Q) and the original MIT-licensed **`agy-fast`** project for pioneering Antigravity batched MCP code tooling (`batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`) and fast `SessionStart` snapshots. **`agy-fast-mem`** recodes those code-acceleration concepts natively in Rust for dramatically lower latency, zero runtime dependencies, and Windows-first stability — and fuses them with a complete cross-session AI memory layer (also available standalone without code tools in [`VRVirtuosos/agy-mem`](https://github.com/VRVirtuosos/agy-mem)). See [CHANGELOG.md](CHANGELOG.md) for full plain-English release notes.
 
+> [!IMPORTANT]
+> **Platform Testing Note (Linux & macOS Feedback Welcome!):** **Windows x64 has been thoroughly tested live inside Google Antigravity**, and Linux (`x86_64`) and macOS (`arm64`) binaries are compiled and integration-tested automatically via GitHub Actions — **however, the Linux and macOS builds have NOT yet been hands-on tested on live Linux/macOS Antigravity workstations.** If you run `agy-fast-mem` on Linux or macOS, **please let us know whether everything works as expected or report any issues/bugs via [GitHub Issues](https://github.com/VRVirtuosos/agy-fast-mem/issues)!**
+
 ---
 
 ## Detailed Gains & New Features Over Original `INK-Q/agy-fast`
