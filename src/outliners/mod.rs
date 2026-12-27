@@ -275,11 +275,14 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
     }
     let allow_single_str = matches!(lang, "js" | "ts");
     let allow_backtick = matches!(lang, "js" | "ts" | "go");
+    let is_rust = lang == "rs";
+    let allow_char_lit = matches!(lang, "rs" | "go" | "c" | "cpp");
     let mut curly: i32 = 0;
     let mut paren: i32 = 0;
     let mut bracket: i32 = 0;
     let mut in_block_comment = false;
     let mut str_delim: Option<char> = None;
+    let mut raw_hashes: Option<usize> = None;
 
     for line in content.lines() {
         let chars: Vec<char> = line.chars().collect();
@@ -287,6 +290,22 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
         while i < chars.len() {
             let c = chars[i];
             let next = chars.get(i + 1).copied();
+
+            if let Some(need_h) = raw_hashes {
+                if c == '"' {
+                    let mut h = 0usize;
+                    while h < need_h && chars.get(i + 1 + h) == Some(&'#') {
+                        h += 1;
+                    }
+                    if h == need_h {
+                        raw_hashes = None;
+                        i += 1 + need_h;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
 
             if in_block_comment {
                 if c == '*' && next == Some('/') {
@@ -317,6 +336,19 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
                 in_block_comment = true;
                 i += 2;
                 continue;
+            }
+            if is_rust {
+                if let Some((h, after)) = clike::match_rust_raw_string_start(&chars, i) {
+                    raw_hashes = Some(h);
+                    i = after;
+                    continue;
+                }
+            }
+            if allow_char_lit && c == '\'' {
+                if let Some(after) = clike::match_char_literal(&chars, i) {
+                    i = after;
+                    continue;
+                }
             }
             if c == '"' || (c == '\'' && allow_single_str) || (c == '`' && allow_backtick) {
                 str_delim = Some(c);

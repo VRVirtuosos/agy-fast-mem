@@ -166,6 +166,66 @@ impl Config {
         }
         cfg
     }
+
+    /// Loads global `config.toml` and merges safe, clamped per-workspace overrides from
+    /// `<workspace>/.agents/agy-fast-mem.toml`. Security-sensitive settings (secret guard,
+    /// stats tracking, write boundaries) can NEVER be weakened by a repository config file.
+    pub fn load_for_workspace(workspace: &Path) -> Self {
+        let mut cfg = Self::load();
+        let path = workspace.join(".agents").join("agy-fast-mem.toml");
+        let Some(raw) = read_clean(&path) else {
+            return cfg;
+        };
+        let mut in_array = false;
+        for line in raw.lines() {
+            let cleaned = strip_inline_comment(line).trim();
+            if cleaned.is_empty() || cleaned.starts_with('[') {
+                continue;
+            }
+            if in_array {
+                if cleaned.contains(']') {
+                    in_array = false;
+                }
+                continue;
+            }
+            let Some((k_raw, v_raw)) = cleaned.split_once('=') else {
+                continue;
+            };
+            let key = k_raw.trim().to_lowercase();
+            let vtrim = v_raw.trim();
+            if key == "ignore_globs" {
+                if vtrim.starts_with('[') && !vtrim.contains(']') {
+                    in_array = true;
+                }
+                continue;
+            }
+            let val = unquote(vtrim);
+            match key.as_str() {
+                "max_output_bytes" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        cfg.max_output_bytes = n.clamp(2000, 32_000);
+                    }
+                }
+                "stale_topic_days" => {
+                    if let Ok(n) = val.parse::<i64>() {
+                        cfg.stale_topic_days = n.clamp(1, 3650);
+                    }
+                }
+                "stale_active_days" => {
+                    if let Ok(n) = val.parse::<i64>() {
+                        cfg.stale_active_days = n.clamp(1, 365);
+                    }
+                }
+                "snapshot_max_chars" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        cfg.snapshot_max_chars = n.clamp(200, 2_000);
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
 }
 
 /// Loads optional per-workspace `<workspace>/.agents/agy-fast-mem.toml` `ignore_globs`.

@@ -9,6 +9,7 @@ mod outliners;
 mod paths;
 mod search;
 mod secrets;
+mod sha256;
 mod slices;
 mod stats;
 mod templates;
@@ -29,8 +30,12 @@ fn print_usage() {
            agy-fast-mem mcp                                     Start persistent MCP stdio server\n  \
            agy-fast-mem hook      <session-start|secret-guard>  Run Antigravity lifecycle hook\n  \
            agy-fast-mem install   [--replace-legacy] [--lazy] [--tools a,b] [--skip-doctor]\n  \
+           agy-fast-mem update    [--check] [--force]           Self-update with pure-Rust SHA-256 verification\n  \
            agy-fast-mem uninstall                               Remove plugin (preserves memories)\n  \
            agy-fast-mem rollback                                Restore backed-up legacy plugins\n  \
+           agy-fast-mem undo-last [--list] [--dry-run] [--force] Undo most recent apply_edits batch\n  \
+           agy-fast-mem scan-secrets [path] [--staged] [--exclude-tests] [--json]\n  \
+           agy-fast-mem reindex   [workspace] [--apply]         Sync INDEX.md dates & orphan topic files\n  \
            agy-fast-mem doctor    [workspace]                   Full live hooks + MCP + schema diagnostics\n  \
            agy-fast-mem bench     [workspace]                   Read-only live latency & token benchmark\n  \
            agy-fast-mem stats     [workspace] [--json] [--reset]  Unified token-savings & live ledger\n  \
@@ -64,6 +69,12 @@ struct ParsedArgs {
     include_archive: bool,
     dry_run: bool,
     all: bool,
+    check_only: bool,
+    force: bool,
+    list_only: bool,
+    apply: bool,
+    staged: bool,
+    exclude_tests: bool,
     scope: String,
     limit: usize,
     max_chars: Option<usize>,
@@ -87,6 +98,12 @@ fn parse_flags(args: &[String], default_limit: usize) -> ParsedArgs {
         include_archive: false,
         dry_run: false,
         all: false,
+        check_only: false,
+        force: false,
+        list_only: false,
+        apply: false,
+        staged: false,
+        exclude_tests: false,
         scope: "all".into(),
         limit: default_limit,
         max_chars: None,
@@ -108,6 +125,12 @@ fn parse_flags(args: &[String], default_limit: usize) -> ParsedArgs {
             "--include-archive" => out.include_archive = true,
             "--dry-run" => out.dry_run = true,
             "--all" => out.all = true,
+            "--check" => out.check_only = true,
+            "--force" => out.force = true,
+            "--list" => out.list_only = true,
+            "--apply" => out.apply = true,
+            "--staged" => out.staged = true,
+            "--exclude-tests" => out.exclude_tests = true,
             "--tools" => {
                 if let Some(val) = args.get(i + 1) {
                     let list: Vec<String> = val
@@ -263,6 +286,54 @@ fn main() {
             if let Err(e) = install::cmd_rollback() {
                 eprintln!("ERROR: {e}");
                 process::exit(1);
+            }
+        }
+        "update" => {
+            let f = parse_flags(&args[1..], 8);
+            match install::cmd_update(f.check_only, f.force) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "undo-last" | "undo" => {
+            let f = parse_flags(&args[1..], 8);
+            match edits::cmd_undo_last(f.list_only, f.dry_run, f.force) {
+                Ok(msg) => print!("{msg}"),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "reindex" => {
+            let f = parse_flags(&args[1..], 8);
+            let ws = resolve_ws(f.pos.first());
+            let dry = !f.apply;
+            match memory::cmd_reindex(&ws, dry) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "scan-secrets" => {
+            let f = parse_flags(&args[1..], 8);
+            let target = resolve_ws(f.pos.first());
+            match secrets::cmd_scan_secrets(&target, f.staged, f.exclude_tests, f.json) {
+                Ok((clean, msg)) => {
+                    println!("{msg}");
+                    if !clean {
+                        process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
             }
         }
         "doctor" => {
@@ -459,7 +530,7 @@ fn main() {
                 process::exit(1);
             };
             let ws = resolve_ws(f.pos.get(1));
-            let cfg = Config::load();
+            let cfg = Config::load_for_workspace(&ws);
             let eff_max = if expand_top {
                 Some(f.max_chars.unwrap_or(cfg.default_context_max_chars))
             } else {

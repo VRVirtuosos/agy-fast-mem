@@ -60,7 +60,7 @@ pub struct ReadSlicesResult {
 }
 
 pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
-    let cfg = Config::load();
+    let cfg = Config::load_for_workspace(cwd);
     let max_bytes = req
         .max_bytes
         .unwrap_or(cfg.max_output_bytes)

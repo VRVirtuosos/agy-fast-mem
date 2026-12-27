@@ -118,8 +118,17 @@ pub fn build_workspace_snapshot(workspace: &Path, max_chars: usize) -> Option<St
         } else {
             if low == "package.json" && !markers.contains(&"Node") {
                 markers.push("Node");
-            } else if low == "cargo.toml" && !markers.contains(&"Rust") {
-                markers.push("Rust");
+            } else if low == "pnpm-workspace.yaml" && !markers.contains(&"pnpm-ws") {
+                markers.push("pnpm-ws");
+            } else if low == "cargo.toml" {
+                if !markers.contains(&"Rust") {
+                    markers.push("Rust");
+                }
+                if let Ok(cargo_txt) = fs::read_to_string(ent.path()) {
+                    if cargo_txt.contains("[workspace]") && !markers.contains(&"Rust-WS") {
+                        markers.push("Rust-WS");
+                    }
+                }
             } else if (low == "pyproject.toml" || low == "requirements.txt")
                 && !markers.contains(&"Python")
             {
@@ -166,11 +175,14 @@ pub fn build_session_start_message(
     format_override: Option<&str>,
     include_snapshot: bool,
 ) -> Option<String> {
-    let cfg = Config::load();
+    let primary_ws = workspace_roots.first().cloned();
+    let cfg = primary_ws
+        .as_deref()
+        .map(Config::load_for_workspace)
+        .unwrap_or_else(Config::load);
     let format = format_override.unwrap_or(cfg.inject_format.as_str());
     let compact = format != "markdown";
 
-    let primary_ws = workspace_roots.first().cloned();
     let snap_cap = cfg.snapshot_max_chars;
 
     let snap_handle = if include_snapshot {

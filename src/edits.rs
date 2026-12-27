@@ -3,14 +3,17 @@ use crate::config::Config;
 use crate::memory::check_memory_file_sanity;
 use crate::outliners::{check_brace_balance, detect_lang};
 use crate::paths::{
-    atomic_write_bytes, enforce_inline_cap, is_binary_bytes, normalize_slashes, unix_now_secs,
+    atomic_write_bytes, atomic_write_str, enforce_inline_cap, is_binary_bytes, normalize_slashes,
+    undo_dir, unix_now_secs,
 };
 use crate::secrets::{detect_secrets, is_memory_path};
+use crate::sha256::{sha256_file, sha256_hex};
 use crate::stats::{record_event, StatEvent};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +26,8 @@ pub struct EditHunk {
     pub start_line: Option<usize>,
     #[serde(default)]
     pub end_line: Option<usize>,
+    #[serde(default)]
+    pub replace_all: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -123,11 +128,44 @@ fn byte_offset_to_line(text: &str, byte_off: usize) -> usize {
 }
 
 /// Applies one hunk with exact matching and unique-block drift auto-recovery (`<= 50` lines).
-fn apply_single_hunk(text: &str, hunk: &EditHunk) -> Result<(String, usize, usize, bool), String> {
+fn apply_single_hunk(
+    text: &str,
+    hunk: &EditHunk,
+) -> Result<(String, usize, usize, bool, usize), String> {
     let target = hunk.target.replace("\r\n", "\n");
     let repl = hunk.replacement.replace("\r\n", "\n");
     if target.is_empty() {
         return Err("Hunk `target` cannot be empty".into());
+    }
+
+    if hunk.replace_all {
+        if target.chars().count() < 2 {
+            return Err("`replaceAll: true` requires a `target` of at least 2 characters".into());
+        }
+        let (lo_byte, hi_byte) = if let (Some(sl), Some(el)) = (hunk.start_line, hunk.end_line) {
+            (
+                find_line_byte_offset(text, sl.max(1)),
+                find_line_byte_offset(text, el.saturating_add(1)),
+            )
+        } else {
+            (0, text.len())
+        };
+        let slice = &text[lo_byte..hi_byte];
+        let hits: Vec<usize> = slice.match_indices(&target).map(|(i, _)| lo_byte + i).collect();
+        if hits.is_empty() {
+            return Err(format!(
+                "Target not found: `{}`",
+                target.lines().next().unwrap_or("").chars().take(60).collect::<String>()
+            ));
+        }
+        let first_ln = byte_offset_to_line(text, hits[0]);
+        let last_ln = byte_offset_to_line(text, *hits.last().unwrap());
+        let replaced_slice = slice.replace(&target, &repl);
+        let mut next = String::with_capacity(text.len() - slice.len() + replaced_slice.len());
+        next.push_str(&text[..lo_byte]);
+        next.push_str(&replaced_slice);
+        next.push_str(&text[hi_byte..]);
+        return Ok((next, first_ln, last_ln, false, hits.len()));
     }
 
     let matches: Vec<usize> = text.match_indices(&target).map(|(i, _)| i).collect();
@@ -182,7 +220,7 @@ fn apply_single_hunk(text: &str, hunk: &EditHunk) -> Result<(String, usize, usiz
             .map(|&off| format!("L{}", byte_offset_to_line(text, off)))
             .collect();
         return Err(format!(
-            "Ambiguous target appears {} times (at {}). Include more context or startLine/endLine.",
+            "Ambiguous target appears {} times (at {}). Include more context, startLine/endLine, or replaceAll:true.",
             matches.len(),
             lines_list.join(", ")
         ));
@@ -194,7 +232,7 @@ fn apply_single_hunk(text: &str, hunk: &EditHunk) -> Result<(String, usize, usiz
     next.push_str(&text[..chosen_off]);
     next.push_str(&repl);
     next.push_str(&text[chosen_off + target.len()..]);
-    Ok((next, start_ln, end_ln, drifted))
+    Ok((next, start_ln, end_ln, drifted, 1))
 }
 
 fn compact_diff(old_text: &str, new_text: &str) -> String {
@@ -274,6 +312,7 @@ fn post_edit_sanity_warnings(path: &Path, content: &str, is_mem: bool) -> Vec<St
 struct PlannedWrite {
     disp: String,
     resolved: PathBuf,
+    orig_raw_bytes: Option<Vec<u8>>,
     old_lf: String,
     new_lf: String,
     is_crlf: bool,
@@ -282,13 +321,243 @@ struct PlannedWrite {
     sanity_warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UndoEntry {
+    path: String,
+    disp: String,
+    existed_before: bool,
+    backup_file: Option<String>,
+    post_sha256: String,
+    skipped_sensitive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UndoManifest {
+    id: String,
+    ts: u64,
+    cwd: String,
+    entries: Vec<UndoEntry>,
+}
+
+fn is_sensitive_filename(path: &Path) -> bool {
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    fname == ".env"
+        || fname.starts_with(".env.")
+        || matches!(ext.as_str(), "pem" | "key" | "p12" | "pfx" | "kdbx")
+        || fname.starts_with("id_rsa")
+        || fname.starts_with("id_ed25519")
+        || fname.contains("secret")
+        || fname.contains("credential")
+}
+
+fn prune_undo_snapshots(max_keep: usize) {
+    let root = undo_dir();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    if dirs.len() > max_keep {
+        for old in &dirs[..dirs.len() - max_keep] {
+            let _ = fs::remove_dir_all(old);
+        }
+    }
+}
+
+fn save_undo_snapshot(cwd: &Path, items: &[(&PlannedWrite, Vec<u8>)]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let ts = unix_now_secs();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let id = format!("{ts:012}-{nanos:09}");
+    let snap_dir = undo_dir().join(&id);
+    if fs::create_dir_all(&snap_dir).is_err() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(undo_dir(), fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&snap_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let mut manifest_entries = Vec::with_capacity(items.len());
+    for (idx, (pw, post_bytes)) in items.iter().enumerate() {
+        let sensitive = is_sensitive_filename(&pw.resolved)
+            || !detect_secrets(&pw.old_lf).is_empty()
+            || !detect_secrets(&pw.new_lf).is_empty();
+        let backup_file = if sensitive {
+            None
+        } else if let Some(ref orig) = pw.orig_raw_bytes {
+            let bname = format!("f{idx}.bak");
+            let bpath = snap_dir.join(&bname);
+            if fs::write(&bpath, orig).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&bpath, fs::Permissions::from_mode(0o600));
+                }
+                Some(bname)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        manifest_entries.push(UndoEntry {
+            path: pw.resolved.to_string_lossy().to_string(),
+            disp: pw.disp.clone(),
+            existed_before: pw.orig_raw_bytes.is_some(),
+            backup_file,
+            post_sha256: sha256_hex(post_bytes),
+            skipped_sensitive: sensitive,
+        });
+    }
+
+    let manifest = UndoManifest {
+        id: id.clone(),
+        ts,
+        cwd: cwd.to_string_lossy().to_string(),
+        entries: manifest_entries,
+    };
+    let Ok(json_str) = serde_json::to_string_pretty(&manifest) else {
+        return None;
+    };
+    let mpath = snap_dir.join("manifest.json");
+    if atomic_write_str(&mpath, &json_str).is_err() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&mpath, fs::Permissions::from_mode(0o600));
+    }
+    prune_undo_snapshots(5);
+    Some(id)
+}
+
+/// Lists or restores the most recent `apply_edits` batch from `~/.gemini/cache/agy-fast-mem/undo/`.
+pub fn cmd_undo_last(list_only: bool, dry_run: bool, force: bool) -> Result<String, String> {
+    let root = undo_dir();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Err("No undo snapshots available (run `apply_edits` first).".into());
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.join("manifest.json").is_file())
+        .collect();
+    dirs.sort();
+    if dirs.is_empty() {
+        return Err("No undo snapshots available.".into());
+    }
+
+    if list_only {
+        let mut out = String::from("Available `apply_edits` undo snapshots (newest first):\n");
+        for d in dirs.iter().rev() {
+            if let Ok(raw) = fs::read_to_string(d.join("manifest.json")) {
+                if let Ok(m) = serde_json::from_str::<UndoManifest>(&raw) {
+                    let names: Vec<&str> = m.entries.iter().map(|e| e.disp.as_str()).collect();
+                    out.push_str(&format!(
+                        "  {} | {} file(s) [{}] | cwd: {}\n",
+                        m.id,
+                        m.entries.len(),
+                        names.join(", "),
+                        m.cwd
+                    ));
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    let latest_dir = dirs.last().unwrap().clone();
+    let raw = fs::read_to_string(latest_dir.join("manifest.json"))
+        .map_err(|e| format!("Failed reading undo manifest: {e}"))?;
+    let manifest: UndoManifest =
+        serde_json::from_str(&raw).map_err(|e| format!("Corrupt undo manifest: {e}"))?;
+
+    // Phase 1: Tamper check against recorded post-edit SHA-256 (protects manual user edits!)
+    let mut tampered = Vec::new();
+    for ent in &manifest.entries {
+        if ent.skipped_sensitive {
+            continue;
+        }
+        let target = PathBuf::from(&ent.path);
+        match sha256_file(&target) {
+            Ok(cur_hash) if cur_hash == ent.post_sha256 => {}
+            Ok(_) => tampered.push(format!("{} (modified on disk after apply_edits)", ent.disp)),
+            Err(_) => tampered.push(format!("{} (missing or unreadable on disk)", ent.disp)),
+        }
+    }
+    if !tampered.is_empty() && !force {
+        return Err(format!(
+            "ABORTED undo-last (0 files changed) — file(s) changed since apply_edits:\n  - {}\nRe-run with `--force` to restore anyway.",
+            tampered.join("\n  - ")
+        ));
+    }
+
+    // Phase 2: Restore (or preview)
+    let mut out = String::new();
+    let prefix = if dry_run { "[DRY RUN] " } else { "" };
+    out.push_str(&format!("{prefix}Undo snapshot `{}` ({} file(s)):\n", manifest.id, manifest.entries.len()));
+    for ent in &manifest.entries {
+        let target = PathBuf::from(&ent.path);
+        if ent.skipped_sensitive {
+            out.push_str(&format!(
+                "  [SKIP] {} (sensitive file was not cached for security)\n",
+                ent.disp
+            ));
+            continue;
+        }
+        if ent.existed_before {
+            let Some(ref bname) = ent.backup_file else {
+                out.push_str(&format!("  [WARN] {} (backup file missing)\n", ent.disp));
+                continue;
+            };
+            let orig = fs::read(latest_dir.join(bname))
+                .map_err(|e| format!("Failed reading backup for {}: {e}", ent.disp))?;
+            if !dry_run {
+                atomic_write_bytes(&target, &orig)?;
+            }
+            out.push_str(&format!("  [RESTORE] {} ({} bytes)\n", ent.disp, orig.len()));
+        } else {
+            if !dry_run && target.exists() {
+                fs::remove_file(&target)
+                    .map_err(|e| format!("Failed removing created file {}: {e}", ent.disp))?;
+            }
+            out.push_str(&format!("  [DELETE] {} (was newly created)\n", ent.disp));
+        }
+    }
+
+    if !dry_run {
+        let _ = fs::remove_dir_all(&latest_dir);
+    }
+    Ok(out)
+}
+
 pub struct ApplyEditsResult {
     pub ok: bool,
     pub text: String,
 }
 
 pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
-    let cfg = Config::load();
+    let cfg = Config::load_for_workspace(cwd);
     let max_bytes = opts
         .max_bytes
         .unwrap_or(cfg.max_output_bytes)
@@ -304,7 +573,7 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
     let cwd_str = cwd.to_string_lossy().to_string();
     let mut planned: Vec<PlannedWrite> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
-    let mut seen_create_lower: HashSet<String> = HashSet::new();
+    let mut seen_paths_lower: HashSet<String> = HashSet::new();
 
     // Phase 1: Validate & compute every file in RAM (zero partial writes on failure!)
     for ed in &opts.edits {
@@ -316,6 +585,13 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
                 continue;
             }
         };
+        let low_key = normalize_slashes(&resolved.to_string_lossy()).to_lowercase();
+        if !seen_paths_lower.insert(low_key) {
+            errors.push(format!(
+                "{disp}: duplicate/case-colliding path in `edits` batch — combine hunks for the same file into one entry"
+            ));
+            continue;
+        }
         let is_mem = is_memory_path(&resolved.to_string_lossy(), &cwd_str);
 
         if ed.create.is_some() && ed.hunks.as_ref().is_some_and(|h| !h.is_empty()) {
@@ -324,13 +600,16 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
         }
 
         if let Some(ref create_body) = ed.create {
-            let low_key = normalize_slashes(&resolved.to_string_lossy()).to_lowercase();
-            if !seen_create_lower.insert(low_key) {
-                errors.push(format!(
-                    "{disp}: duplicate/case-colliding `create` path in batch"
-                ));
-                continue;
-            }
+            let orig_raw_bytes = if resolved.is_file() {
+                fs::read(&resolved).ok()
+            } else {
+                None
+            };
+            let old_lf = orig_raw_bytes
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b)).ok())
+                .map(|s| s.replace("\r\n", "\n"))
+                .unwrap_or_default();
             let new_lf = create_body.replace("\r\n", "\n");
             if is_mem {
                 let hits = detect_secrets(&new_lf);
@@ -349,7 +628,8 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
             planned.push(PlannedWrite {
                 disp: disp.clone(),
                 resolved,
-                old_lf: String::new(),
+                orig_raw_bytes,
+                old_lf,
                 new_lf,
                 is_crlf: false,
                 has_bom: false,
@@ -381,6 +661,7 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
             ));
             continue;
         }
+        let orig_raw_bytes = Some(raw_bytes.clone());
         let has_bom = raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
         let raw_str = match String::from_utf8(if has_bom {
             raw_bytes[3..].to_vec()
@@ -403,9 +684,13 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
 
         for (hi, h) in hunks.iter().enumerate() {
             match apply_single_hunk(&cur, h) {
-                Ok((next, sl, el, drifted)) => {
+                Ok((next, sl, el, drifted, count)) => {
                     cur = next;
-                    ranges_changed.push(format!("L{sl}-L{el}"));
+                    if count > 1 {
+                        ranges_changed.push(format!("L{sl}-L{el} ({count}x)"));
+                    } else {
+                        ranges_changed.push(format!("L{sl}-L{el}"));
+                    }
                     if drifted {
                         drift_count += 1;
                     }
@@ -444,6 +729,7 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
         planned.push(PlannedWrite {
             disp: disp.clone(),
             resolved,
+            orig_raw_bytes,
             old_lf,
             new_lf: cur,
             is_crlf,
@@ -465,9 +751,10 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
         return ApplyEditsResult { ok: false, text: msg };
     }
 
-    // Phase 2: Commit (or dry-run)
+    // Phase 2: Commit (or dry-run) + record tamper-safe, secret-safe undo snapshot
     let mut full_out = String::new();
     let mut committed = 0usize;
+    let mut undo_records: Vec<(&PlannedWrite, Vec<u8>)> = Vec::new();
     for pw in &planned {
         if !opts.dry_run {
             let encoded_str = if pw.is_crlf {
@@ -484,6 +771,7 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
                 errors.push(format!("{}: {e}", pw.disp));
                 continue;
             }
+            undo_records.push((pw, bytes));
         }
         committed += 1;
         let prefix = if opts.dry_run { "[DRY RUN] " } else { "" };
@@ -493,6 +781,9 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
             full_out.push_str(&format!("  [SANITY WARN] {w}\n"));
         }
         full_out.push('\n');
+    }
+    if !opts.dry_run && !undo_records.is_empty() {
+        let _ = save_undo_snapshot(cwd, &undo_records);
     }
 
     if !errors.is_empty() {

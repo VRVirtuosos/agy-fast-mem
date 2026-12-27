@@ -62,16 +62,75 @@ fn make_target_re() -> &'static Regex {
     })
 }
 
+fn py_paren_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut str_d: Option<char> = None;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(d) = str_d {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == d {
+                str_d = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '#' {
+            break;
+        }
+        if c == '"' || c == '\'' {
+            str_d = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == '(' || c == '[' {
+            delta += 1;
+        } else if c == ')' || c == ']' {
+            delta -= 1;
+        }
+        i += 1;
+    }
+    delta
+}
+
 fn outline_python(lines: &[&str]) -> Vec<Symbol> {
     let mut syms: Vec<Symbol> = Vec::new();
     let mut stack: Vec<(usize, usize)> = Vec::new(); // (sym_idx, indent)
+    let mut sig_parens = 0i32;
+    let mut triple_delim: Option<&'static str> = None;
 
     for (idx, &line) in lines.iter().enumerate() {
         let line_no = idx + 1;
         let trimmed = line.trim();
+
+        if let Some(delim) = triple_delim {
+            if trimmed.matches(delim).count() % 2 == 1 {
+                triple_delim = None;
+            }
+            continue;
+        }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        // Track multi-line PEP-8 / Black function or class signatures before checking indent-pop
+        if sig_parens > 0 {
+            sig_parens = (sig_parens + py_paren_delta(line)).max(0);
+            continue;
+        }
+        if trimmed.starts_with("\"\"\"") && trimmed.matches("\"\"\"").count() % 2 == 1 {
+            triple_delim = Some("\"\"\"");
+            continue;
+        }
+        if trimmed.starts_with("'''") && trimmed.matches("'''").count() % 2 == 1 {
+            triple_delim = Some("'''");
+            continue;
+        }
+
         let indent = line.len() - line.trim_start().len();
         while let Some(&(_, open_ind)) = stack.last() {
             if indent <= open_ind {
@@ -98,6 +157,7 @@ fn outline_python(lines: &[&str]) -> Vec<Symbol> {
                 est_tokens: 0,
             });
             stack.push((sym_idx, indent));
+            sig_parens = py_paren_delta(line).max(0);
         }
     }
 

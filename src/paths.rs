@@ -68,6 +68,10 @@ pub fn rollback_dir() -> PathBuf {
     cache_dir().join("rollback")
 }
 
+pub fn undo_dir() -> PathBuf {
+    cache_dir().join("undo")
+}
+
 pub fn stats_log_path() -> PathBuf {
     cache_dir().join("stats.jsonl")
 }

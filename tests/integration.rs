@@ -712,3 +712,170 @@ fn mcp_stdio_dual_framing_all_six_tools_edits_safety_and_stats() {
     let after_json: Value = serde_json::from_str(&st_after).unwrap();
     assert_eq!(after_json["live_cumulative"]["total_calls"].as_u64(), Some(0));
 }
+
+#[test]
+fn v1_1_glob_git_safety_multiline_outliners_undo_reindex_and_scan_secrets() {
+    let sb = Sandbox::new("v11");
+    let ws = &sb.project_dir;
+    let _ = run_bin(&sb, &["install", "--skip-doctor"], None);
+    let _ = run_bin(&sb, &["init", ws.to_str().unwrap()], None);
+
+    fs::create_dir_all(ws.join("src").join("nested")).unwrap();
+    fs::create_dir_all(ws.join("py")).unwrap();
+    fs::create_dir_all(ws.join("js")).unwrap();
+
+    // 1. Multi-line Rust signature + char literal `'{'` + raw string `r#"{"#` + #[test]
+    let rs_src = r####"
+pub fn multiline_worker(
+    alpha: usize,
+    beta: &str,
+) -> bool {
+    let open = '{';
+    let raw = r#"unclosed { in raw string"#;
+    alpha > 0 && !beta.is_empty() && open == '{' && !raw.is_empty()
+}
+
+#[test]
+fn checks_multiline_behavior() {
+    assert!(multiline_worker(1, "ok"));
+}
+"####;
+    fs::write(ws.join("src").join("root.rs"), rs_src).unwrap();
+    fs::write(ws.join("src").join("nested").join("leaf.rs"), "pub fn leaf() {}\n").unwrap();
+
+    // 2. Python PEP-8 / Black multi-line def signature + docstring
+    let py_src = "def fetch_records(\n    user_id: int,\n    limit: int = 25,\n) -> list:\n    \"\"\"\nZero-indent docstring line.\n    \"\"\"\n    return [user_id, limit]\n\ndef second_fn():\n    return 2\n";
+    fs::write(ws.join("py").join("worker.py"), py_src).unwrap();
+
+    // 3. JS describe/it test landmarks
+    let js_src = "describe('Cart suite', () => {\n  it('adds item cleanly', () => {\n    const x = 1;\n  });\n});\n";
+    fs::write(ws.join("js").join("cart.test.js"), js_src).unwrap();
+
+    // Test A: `src/**/*.rs` matches BOTH root-level `src/root.rs` AND `src/nested/leaf.rs`,
+    // plus `{rs,py}` brace glob, Windows `\` normalization, and `path` scoping!
+    let glob_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "queries": [
+            { "type": "glob", "pattern": "src/**/*.rs" },
+            { "type": "glob", "pattern": "src\\**\\*.rs" },
+            { "type": "glob", "pattern": "**/*.{rs,py}" },
+            { "type": "glob", "path": "src/nested", "pattern": "*.rs" }
+        ]
+    })
+    .to_string();
+    let (gc, g_out, g_err) = run_bin(&sb, &["--cli", "search", &glob_args], None);
+    assert_eq!(gc, 0, "stderr={g_err}\nout={g_out}");
+    assert!(g_out.contains("src/root.rs"), "src/**/*.rs missed root.rs: {g_out}");
+    assert!(g_out.contains("src/nested/leaf.rs"), "out={g_out}");
+    assert!(g_out.contains("py/worker.py"), "brace glob missed worker.py: {g_out}");
+
+    // Test B: `git` read-only hardening blocks mutating flags (`branch -D`, `tag v9`, `diff --output`)
+    let git_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "queries": [
+            { "type": "git", "pattern": "branch -D main" },
+            { "type": "git", "pattern": "branch new-evil" },
+            { "type": "git", "pattern": "tag v9.9.9" },
+            { "type": "git", "pattern": "diff --output=pwn.txt" }
+        ]
+    })
+    .to_string();
+    let (gtc, gt_out, _) = run_bin(&sb, &["--cli", "search", &git_args], None);
+    assert_eq!(gtc, 0);
+    assert_eq!(
+        gt_out.matches("blocked").count(),
+        4,
+        "all 4 mutating git calls must be blocked: {gt_out}"
+    );
+
+    // Test C: Multi-line Rust & Python signatures + JS/Rust test landmarks
+    let ol_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "paths": ["src/root.rs", "py/worker.py", "js/cart.test.js"],
+        "mode": "outline"
+    })
+    .to_string();
+    let (oc, o_out, o_err) = run_bin(&sb, &["--cli", "outline", &ol_args], None);
+    assert_eq!(oc, 0, "stderr={o_err}\nout={o_out}");
+    assert!(o_out.contains("L2   -L9"), "Rust multi-line fn must span body: {o_out}");
+    assert!(o_out.contains("[test] checks_multiline_behavior"), "Rust #[test] landmark missing: {o_out}");
+    assert!(o_out.contains("L1   -L9    [fn] fetch_records"), "Python multi-line def closed early: {o_out}");
+    assert!(o_out.contains("[test] describe: Cart suite"), "JS test landmark missing: {o_out}");
+    assert!(o_out.contains("[test] it: adds item cleanly"), "JS it() landmark missing: {o_out}");
+
+    // Test D: Rust char literal `'{'` and raw string must NOT trigger false brace sanity warning,
+    // AND duplicate file path in `apply_edits` aborts atomically, AND `replaceAll` works!
+    let dup_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "edits": [
+            { "path": "src/nested/leaf.rs", "hunks": [{ "target": "leaf", "replacement": "a" }] },
+            { "path": "src/nested/leaf.rs", "hunks": [{ "target": "leaf", "replacement": "b" }] }
+        ]
+    })
+    .to_string();
+    let (dc, d_out, _) = run_bin(&sb, &["--cli", "edit", &dup_args], None);
+    assert_ne!(dc, 0, "duplicate path edit must abort atomically: {d_out}");
+    assert!(d_out.contains("duplicate/case-colliding path"), "out={d_out}");
+
+    // Test replaceAll + clean Rust brace balance + undo-last tamper protection & restore
+    let target_file = ws.join("src").join("rename_me.rs");
+    fs::write(&target_file, "pub fn go() -> char {\r\n    let foo = '{';\r\n    let _foo = foo;\r\n    foo\r\n}\r\n").unwrap();
+    let rep_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "edits": [
+            { "path": "src/rename_me.rs", "hunks": [{ "target": "foo", "replacement": "bar", "replaceAll": true }] },
+            { "path": "src/brand_new.txt", "create": "fresh\n" }
+        ]
+    })
+    .to_string();
+    let (rc, r_out, r_err) = run_bin(&sb, &["--cli", "edit", &rep_args], None);
+    assert_eq!(rc, 0, "stderr={r_err}\nout={r_out}");
+    assert!(r_out.contains("(4x)"), "replaceAll count missing: {r_out}");
+    assert!(!r_out.contains("SANITY WARN"), "Rust char literal '{{' caused false warning: {r_out}");
+    assert!(ws.join("src").join("brand_new.txt").is_file());
+
+    // Simulate manual user edit -> undo-last MUST refuse without --force
+    fs::write(&target_file, "// manual user edit\n").unwrap();
+    let (uc_blocked, u_block_out, u_block_err) = run_bin(&sb, &["undo-last"], None);
+    assert_ne!(uc_blocked, 0, "undo-last must abort on tampered file: {u_block_out}");
+    assert!(u_block_err.contains("ABORTED undo-last"), "err={u_block_err}");
+
+    // undo-last --force restores original CRLF bytes and deletes brand_new.txt
+    let (uc_ok, u_ok_out, u_ok_err) = run_bin(&sb, &["undo-last", "--force"], None);
+    assert_eq!(uc_ok, 0, "stderr={u_ok_err}\nout={u_ok_out}");
+    assert!(fs::read_to_string(&target_file).unwrap().contains("let foo = '{';\r\n"));
+    assert!(!ws.join("src").join("brand_new.txt").exists());
+
+    // Test E: Memory `reindex` (dry-run then apply) refreshes stale date, adds orphan, flags dead link
+    let mem_dir = ws.join(".agents").join("memory");
+    fs::write(
+        mem_dir.join("orphan-topic.md"),
+        "# Orphan Topic Guide\n\n_Last updated: 2026-12-27_\n\n## Caching\nKeep it fast.\n",
+    )
+    .unwrap();
+    let idx_p = mem_dir.join("INDEX.md");
+    let mut idx_txt = fs::read_to_string(&idx_p).unwrap();
+    idx_txt.push_str("| [deleted-file.md](deleted-file.md) | old | Dead row | 2025-01-01 |\n");
+    fs::write(&idx_p, idx_txt).unwrap();
+
+    let (rx_dry, rx_dry_out, _) = run_bin(&sb, &["reindex", ws.to_str().unwrap()], None);
+    assert_eq!(rx_dry, 0);
+    assert!(rx_dry_out.contains("[DRY RUN]"), "out={rx_dry_out}");
+    assert!(rx_dry_out.contains("orphan-topic.md"), "out={rx_dry_out}");
+    assert!(rx_dry_out.contains("[DEAD] deleted-file.md"), "out={rx_dry_out}");
+
+    let (rx_app, rx_app_out, _) = run_bin(&sb, &["reindex", ws.to_str().unwrap(), "--apply"], None);
+    assert_eq!(rx_app, 0, "out={rx_app_out}");
+    assert!(fs::read_to_string(&idx_p).unwrap().contains("[orphan-topic.md](orphan-topic.md)"));
+
+    // Test F: `scan-secrets` CLI exits 0 on clean repo, exits 1 on synthetic secret
+    let (sc_clean, sc_clean_out, _) = run_bin(&sb, &["scan-secrets", ws.to_str().unwrap()], None);
+    assert_eq!(sc_clean, 0, "out={sc_clean_out}");
+    assert!(sc_clean_out.contains("CLEAN"), "out={sc_clean_out}");
+
+    let leak_token = format!("ghp_{}", "a".repeat(36));
+    fs::write(ws.join("src").join("oops.txt"), format!("token = {leak_token}\n")).unwrap();
+    let (sc_hit, sc_hit_out, _) = run_bin(&sb, &["scan-secrets", ws.to_str().unwrap(), "--json"], None);
+    assert_eq!(sc_hit, 1, "out={sc_hit_out}");
+    assert!(sc_hit_out.contains("src/oops.txt"), "out={sc_hit_out}");
+}

@@ -210,7 +210,7 @@ pub fn run_checks_batch(
     compact_mode: bool,
     max_bytes_override: Option<usize>,
 ) -> RunChecksBatchResult {
-    let cfg = Config::load();
+    let cfg = Config::load_for_workspace(cwd);
     let max_bytes = max_bytes_override
         .unwrap_or(cfg.max_output_bytes)
         .clamp(1500, 32_000);

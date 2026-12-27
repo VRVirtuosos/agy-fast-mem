@@ -394,38 +394,102 @@ fn run_grep_query(
     out
 }
 
+fn compile_glob_regex(raw_pat: &str) -> Option<Regex> {
+    let norm = raw_pat
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    let chars: Vec<char> = norm.chars().collect();
+    let mut rx = String::from("(?i)^");
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*' && chars.get(i + 1) == Some(&'*') {
+            if chars.get(i + 2) == Some(&'/') {
+                rx.push_str("(?:.*/)?");
+                i += 3;
+            } else {
+                rx.push_str(".*");
+                i += 2;
+            }
+            continue;
+        }
+        if chars[i] == '*' {
+            rx.push_str("[^/]*");
+            i += 1;
+            continue;
+        }
+        if chars[i] == '?' {
+            rx.push('.');
+            i += 1;
+            continue;
+        }
+        if chars[i] == '{' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') {
+                let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                let parts: Vec<String> = inner
+                    .split(',')
+                    .map(|p| regex::escape(p.trim()))
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                if !parts.is_empty() {
+                    rx.push_str("(?:");
+                    rx.push_str(&parts.join("|"));
+                    rx.push(')');
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        rx.push_str(&regex::escape(&chars[i].to_string()));
+        i += 1;
+    }
+    rx.push('$');
+    Regex::new(&rx).ok()
+}
+
 fn run_glob_or_fuzzy(q: &SearchQuery, cwd: &Path) -> String {
-    let pat = q.pattern.trim().to_lowercase();
+    let pat = q.pattern.trim().replace('\\', "/").to_lowercase();
     if pat.is_empty() {
         return "ERROR: empty pattern".into();
     }
     let max_m = q.max_matches.unwrap_or(30).clamp(1, 200);
     let is_glob = q.qtype.eq_ignore_ascii_case("glob");
+    let has_slash = pat.contains('/');
     let glob_re = if is_glob {
-        let rx = format!(
-            "(?i)^{}$",
-            regex::escape(&pat)
-                .replace(r"\*\*", ".*")
-                .replace(r"\*", "[^/]*")
-                .replace(r"\?", ".")
-        );
-        Regex::new(&rx).ok()
+        compile_glob_regex(&pat)
     } else {
         None
     };
 
+    let search_root = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) => {
+            let p = PathBuf::from(sub);
+            if p.is_absolute() { p } else { cwd.join(p) }
+        }
+        None => cwd.to_path_buf(),
+    };
+    if !search_root.exists() {
+        return format!("ERROR: path not found: {}", search_root.display());
+    }
+
     let mut scored: Vec<(usize, String)> = Vec::new();
-    for ent in build_walker(cwd, cwd).flatten() {
+    for ent in build_walker(&search_root, cwd).flatten() {
         let p = ent.path();
         if !p.is_file() || is_noisy_artifact(p) {
             continue;
         }
         let disp = rel_display(p, cwd);
         let low = disp.to_lowercase();
+        let sub_low = rel_display(p, &search_root).to_lowercase();
         if is_glob {
             let hit = glob_re
                 .as_ref()
-                .map(|r| r.is_match(&low) || r.is_match(low.rsplit('/').next().unwrap_or(&low)))
+                .map(|r| {
+                    r.is_match(&low)
+                        || r.is_match(&sub_low)
+                        || (!has_slash && r.is_match(low.rsplit('/').next().unwrap_or(&low)))
+                })
                 .unwrap_or_else(|| low.contains(&pat));
             if hit {
                 scored.push((0, disp));
@@ -512,40 +576,66 @@ fn run_related_query(q: &SearchQuery, cwd: &Path) -> String {
     let stem_low = stem.to_lowercase();
     let target_disp = rel_display(&target_p, cwd);
 
-    for ent in build_walker(cwd, cwd).flatten() {
-        let p = ent.path();
-        if !p.is_file() || is_noisy_artifact(p) {
-            continue;
-        }
-        let disp = rel_display(p, cwd);
-        if disp == target_disp {
-            continue;
-        }
-        let low = disp.to_lowercase();
-        if (low.contains("test") || low.contains("spec")) && low.contains(&stem_low) {
-            tests.push(disp.clone());
-            continue;
-        }
-        if lang == "lsl" && detect_lang(p) == "lsl" && !lsl_consts.is_empty() {
-            if let SafeTextRead::Ok { text, .. } = read_text_safe(p, DEFAULT_MAX_FILE_BYTES) {
-                let shared: Vec<&String> = lsl_consts
-                    .iter()
-                    .filter(|c| text.contains(c.as_str()))
-                    .take(3)
-                    .collect();
-                if !shared.is_empty() {
-                    let names: Vec<&str> = shared.iter().map(|s| s.as_str()).collect();
-                    lsl_peers.push(format!("{disp} (shared: {})", names.join(", ")));
-                }
+    let candidates: Vec<(PathBuf, String)> = build_walker(cwd, cwd)
+        .flatten()
+        .filter_map(|ent| {
+            let p = ent.path().to_path_buf();
+            if !p.is_file() || is_noisy_artifact(&p) {
+                return None;
             }
-        } else if let Some(ref re) = import_re {
-            if matches!(detect_lang(p), "js" | "ts" | "rs" | "py" | "go" | "c" | "cpp") {
-                if let SafeTextRead::Ok { text, .. } = read_text_safe(p, 512 * 1024) {
-                    if re.is_match(&text) {
-                        importers.push(disp);
+            let disp = rel_display(&p, cwd);
+            if disp == target_disp {
+                return None;
+            }
+            Some((p, disp))
+        })
+        .collect();
+
+    let per_file: Vec<(Option<String>, Option<String>, Option<String>)> = candidates
+        .par_iter()
+        .map(|(p, disp)| {
+            let low = disp.to_lowercase();
+            if (low.contains("test") || low.contains("spec")) && low.contains(&stem_low) {
+                return (None, Some(disp.clone()), None);
+            }
+            if lang == "lsl" && detect_lang(p) == "lsl" && !lsl_consts.is_empty() {
+                if let SafeTextRead::Ok { text, .. } = read_text_safe(p, DEFAULT_MAX_FILE_BYTES) {
+                    let shared: Vec<&String> = lsl_consts
+                        .iter()
+                        .filter(|c| text.contains(c.as_str()))
+                        .take(3)
+                        .collect();
+                    if !shared.is_empty() {
+                        let names: Vec<&str> = shared.iter().map(|s| s.as_str()).collect();
+                        return (
+                            None,
+                            None,
+                            Some(format!("{disp} (shared: {})", names.join(", "))),
+                        );
+                    }
+                }
+            } else if let Some(ref re) = import_re {
+                if matches!(detect_lang(p), "js" | "ts" | "rs" | "py" | "go" | "c" | "cpp") {
+                    if let SafeTextRead::Ok { text, .. } = read_text_safe(p, 512 * 1024) {
+                        if re.is_match(&text) {
+                            return (Some(disp.clone()), None, None);
+                        }
                     }
                 }
             }
+            (None, None, None)
+        })
+        .collect();
+
+    for (imp, tst, peer) in per_file {
+        if let Some(i) = imp {
+            importers.push(i);
+        }
+        if let Some(t) = tst {
+            tests.push(t);
+        }
+        if let Some(l) = peer {
+            lsl_peers.push(l);
         }
     }
 
@@ -581,6 +671,135 @@ fn run_related_query(q: &SearchQuery, cwd: &Path) -> String {
     }
 }
 
+fn validate_readonly_git_args(sub: &str, rest: &[String]) -> Result<(), String> {
+    // Block output-writing and external-command flags across all subcommands
+    for arg in rest {
+        let low = arg.to_lowercase();
+        if low == "--output"
+            || low.starts_with("--output=")
+            || low == "--ext-diff"
+            || low == "--textconv"
+            || low == "-c"
+            || low.starts_with("--exec=")
+        {
+            return Err(format!("ERROR: git flag `{arg}` is blocked in read-only mode"));
+        }
+    }
+
+    if sub == "branch" {
+        let mut allow_next_val = false;
+        let mut list_mode = false;
+        for arg in rest {
+            if allow_next_val {
+                allow_next_val = false;
+                continue;
+            }
+            if !arg.starts_with('-') {
+                if !list_mode {
+                    return Err(format!(
+                        "ERROR: `git branch {arg}` blocked (pass `--list` to filter branches read-only)"
+                    ));
+                }
+                continue;
+            }
+            let ok = matches!(
+                arg.as_str(),
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "-l"
+                    | "--list"
+                    | "--show-current"
+                    | "--no-color"
+                    | "--color"
+                    | "--merged"
+                    | "--no-merged"
+                    | "--contains"
+                    | "--no-contains"
+                    | "--points-at"
+            ) || arg.starts_with("--sort=")
+                || arg.starts_with("--format=")
+                || arg.starts_with("--abbrev")
+                || arg.starts_with("--color=")
+                || arg.starts_with("--contains=")
+                || arg.starts_with("--no-contains=")
+                || arg.starts_with("--merged=")
+                || arg.starts_with("--no-merged=")
+                || arg.starts_with("--points-at=");
+            if !ok {
+                return Err(format!(
+                    "ERROR: mutating or disallowed `git branch` flag `{arg}` blocked in read-only mode"
+                ));
+            }
+            if matches!(arg.as_str(), "-l" | "--list") {
+                list_mode = true;
+            }
+            if matches!(
+                arg.as_str(),
+                "--contains" | "--no-contains" | "--merged" | "--no-merged" | "--points-at"
+            ) {
+                allow_next_val = true;
+            }
+        }
+    } else if sub == "tag" {
+        let mut allow_next_val = false;
+        let mut list_mode = false;
+        for arg in rest {
+            if allow_next_val {
+                allow_next_val = false;
+                continue;
+            }
+            if !arg.starts_with('-') {
+                if !list_mode {
+                    return Err(format!(
+                        "ERROR: `git tag {arg}` blocked (pass `-l` / `--list` to list tags read-only)"
+                    ));
+                }
+                continue;
+            }
+            let ok = matches!(
+                arg.as_str(),
+                "-l" | "--list"
+                    | "-n"
+                    | "--no-color"
+                    | "--color"
+                    | "--merged"
+                    | "--no-merged"
+                    | "--contains"
+                    | "--no-contains"
+                    | "--points-at"
+            ) || arg.starts_with("-n")
+                || arg.starts_with("--sort=")
+                || arg.starts_with("--format=")
+                || arg.starts_with("--color=")
+                || arg.starts_with("--contains=")
+                || arg.starts_with("--no-contains=")
+                || arg.starts_with("--merged=")
+                || arg.starts_with("--no-merged=")
+                || arg.starts_with("--points-at=");
+            if !ok {
+                return Err(format!(
+                    "ERROR: mutating or disallowed `git tag` flag `{arg}` blocked in read-only mode"
+                ));
+            }
+            if matches!(arg.as_str(), "-l" | "--list") {
+                list_mode = true;
+            }
+            if matches!(
+                arg.as_str(),
+                "--contains" | "--no-contains" | "--merged" | "--no-merged" | "--points-at"
+            ) {
+                allow_next_val = true;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn run_git_query(q: &SearchQuery, cwd: &Path) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !q.pattern.trim().is_empty() {
@@ -590,13 +809,16 @@ fn run_git_query(q: &SearchQuery, cwd: &Path) -> String {
         parts.extend(extra.iter().cloned());
     }
     let Some(sub) = parts.first().map(|s| s.to_lowercase()) else {
-        return "ERROR: git query requires a read-only subcommand (status|diff|log|show|branch|rev-parse|ls-files)".into();
+        return "ERROR: git query requires a read-only subcommand (status|diff|log|show|branch|tag|blame|rev-parse|ls-files)".into();
     };
     if !matches!(
         sub.as_str(),
-        "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files"
+        "status" | "diff" | "log" | "show" | "branch" | "tag" | "blame" | "rev-parse" | "ls-files"
     ) {
         return format!("ERROR: git subcommand `{sub}` is not in the read-only allowlist");
+    }
+    if let Err(msg) = validate_readonly_git_args(&sub, &parts[1..]) {
+        return msg;
     }
     let out = Command::new("git")
         .arg("-C")
@@ -664,7 +886,7 @@ pub fn run_batch_search_with_stats(
     max_bytes_override: Option<usize>,
     record_stats: bool,
 ) -> BatchSearchResult {
-    let cfg = Config::load();
+    let cfg = Config::load_for_workspace(cwd);
     let max_bytes = max_bytes_override
         .unwrap_or(cfg.max_output_bytes)
         .clamp(1000, 32_000);

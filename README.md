@@ -54,6 +54,19 @@ To safely back up existing `agy-fast` / `agy-mem` plugins into `~/.gemini/cache/
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/VRVirtuosos/agy-fast-mem/main/install.ps1))) -ReplaceLegacy
 ```
 
+### macOS & Linux (1-Line POSIX `sh` — SHA-256 Verified)
+```sh
+curl -fsSL https://raw.githubusercontent.com/VRVirtuosos/agy-fast-mem/main/install.sh | sh
+# With legacy plugin backup & 2-second rollback:
+curl -fsSL https://raw.githubusercontent.com/VRVirtuosos/agy-fast-mem/main/install.sh | sh -s -- --replace-legacy
+```
+
+### Self-Update Anytime
+```powershell
+agy-fast-mem update --check   # Check for a newer GitHub Release without changing files
+agy-fast-mem update           # Pure-Rust SHA-256 verified update (preserves --lazy / --tools)
+```
+
 ### Download Binary (Windows, macOS arm64, Linux x64)
 Grab your OS binary from [**GitHub Releases**](https://github.com/VRVirtuosos/agy-fast-mem/releases/latest) and run:
 ```powershell
@@ -118,8 +131,12 @@ Run `agy-fast-mem bench .` anytime for a read-only live latency & token benchmar
 ## CLI & Configuration Reference
 
 ```powershell
-# Diagnostics, Stats & Benchmarks
+# Diagnostics, Self-Update, Undo, Security & Benchmarks
 agy-fast-mem doctor .             # Live cmd /c hooks + MCP stdio + agy validate --strict + savings
+agy-fast-mem update [--check]     # Pure-Rust SHA-256 verified self-updater (preserves MCP prefs)
+agy-fast-mem undo-last [--list]   # Tamper-checked restore of most recent apply_edits batch
+agy-fast-mem scan-secrets . [--staged] [--exclude-tests] [--json]
+agy-fast-mem reindex . [--apply]  # Non-destructive INDEX.md date/orphan sync
 agy-fast-mem stats . [--json] [--reset]
 agy-fast-mem bench .              # Read-only workspace speed & token benchmark
 agy-fast-mem swarm-brief          # 1-line CLI brief for /swarm workers
@@ -156,9 +173,14 @@ enable_spill = true              # Auto-spill >8.8 KB outputs (24h lazy cleanup)
 stats_tracking = true            # Append live deltas to ~/.gemini/cache/agy-fast-mem/stats.jsonl
 ```
 
-### Optional Per-Workspace Ignore Globs (`<workspace>/.agents/agy-fast-mem.toml`)
+### Optional Per-Workspace Overrides (`<workspace>/.agents/agy-fast-mem.toml`)
 ```toml
 ignore_globs = ["generated/**", "frozen/**"]
+# Optional safe clamped overrides (never weaken secret guard or write boundaries):
+# max_output_bytes = 12000
+# stale_topic_days = 60
+# stale_active_days = 10
+# snapshot_max_chars = 700
 ```
 
 ---

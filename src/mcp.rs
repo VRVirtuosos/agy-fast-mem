@@ -70,7 +70,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "apply_edits",
-            "description": "Atomic multi-file edits preserving CRLF/LF & BOM, drift auto-recovery, memory secret guard, <1ms JSON/brace/LSL sanity check, compact diff, and optional verify. edits:[{path,create?:\"file text\",hunks?:[{target,replacement,startLine?,endLine?}]}].",
+            "description": "Atomic multi-file edits preserving CRLF/LF & BOM, drift auto-recovery, memory secret guard, undo-last snapshot, <1ms JSON/brace/LSL sanity check, compact diff, and optional verify. edits:[{path,create?:\"file text\",hunks?:[{target,replacement,startLine?,endLine?,replaceAll?}]}].",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -104,7 +104,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "memory_ops",
-            "description": "Batch 1-10 warm memory actions (zero PowerShell). ops:[{action,file?,section?,query?,symptom?,cause?,fix?,status?,goal?,next?,blockers?,olderThan?,dryRun?,all?,reset?}]. Actions: savings|stats, outline, read_section, context, search, lesson, handoff, archive, check, init. Keep single small reads on built-in read_file.",
+            "description": "Batch 1-10 warm memory actions (zero PowerShell). ops:[{action,file?,section?,query?,symptom?,cause?,fix?,status?,goal?,next?,blockers?,olderThan?,dryRun?,all?,reset?}]. Actions: savings|stats, outline, read_section, context, search, lesson, handoff, archive, reindex, check, init. Keep single small reads on built-in read_file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -195,7 +195,7 @@ pub fn run_memory_ops(
     ops: &[MemoryOp],
     max_bytes_override: Option<usize>,
 ) -> (bool, String) {
-    let cfg = Config::load();
+    let cfg = Config::load_for_workspace(cwd);
     let max_bytes = max_bytes_override
         .unwrap_or(cfg.max_output_bytes)
         .clamp(1500, 32_000);
@@ -383,6 +383,16 @@ pub fn run_memory_ops(
                     }
                 }
             }
+            "reindex" => {
+                let dry = op.dry_run.unwrap_or(true);
+                match memory::cmd_reindex(cwd, dry) {
+                    Ok(msg) => full_out.push_str(&format!("{msg}\n")),
+                    Err(e) => {
+                        all_ok = false;
+                        full_out.push_str(&format!("ERROR: {e}\n"));
+                    }
+                }
+            }
             "check" | "status" => {
                 let rep = memory::run_check(cwd);
                 let errs = rep.issues.iter().filter(|i| i.severity == "error").count();
@@ -464,7 +474,7 @@ pub fn dispatch_tool_call(name: &str, args: &Value, default_cwd: &Path) -> (bool
         },
         "quick_outline" => match parse_vec_or_json_string::<String>(args.get("paths")) {
             Ok(paths) if !paths.is_empty() => {
-                let cfg = Config::load();
+                let cfg = Config::load_for_workspace(&cwd);
                 let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("outline");
                 let mb = max_bytes.unwrap_or(cfg.max_output_bytes).clamp(1000, 32_000);
                 let res = run_outline_batch(&cwd, &paths, mode, mb, cfg.enable_spill);

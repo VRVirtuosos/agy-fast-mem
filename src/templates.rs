@@ -18,7 +18,7 @@ pub const LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 pub const PLUGIN_JSON: &str = r#"{
   "name": "agy-fast-mem",
   "displayName": "agy-fast-mem",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "description": "Unified single-binary Rust MCP, hooks, and CLI engine for Google Antigravity: in-process ripgrep batch search, first-class LSL/SLua + 18-language outlining, atomic CRLF-safe edits, concurrent checks, compact ~15ms SessionStart recall, RegexSet secret guard, and unified token-savings telemetry.",
   "logo": "assets/logo.svg",
   "license": "MIT",
@@ -171,10 +171,10 @@ pub const SKILL_AGY_FAST_MEM_MD: &str = r#"---
 name: agy-fast-mem
 description: Operate the unified agy-fast-mem Rust engine (in-process ripgrep code acceleration, first-class LSL/SLua + 18-language outlining, atomic edits, concurrent checks, local Markdown AI memory, live token-savings stats, workspace benchmarks, and rollback). Use whenever the user asks for token savings or stats, LSL/SLua outlines or symbol slices, cross-domain code+memory searches, recording lessons/hand-offs, archiving old memories, running benchmarks, configuring config.toml or ignore_globs, or rolling back plugins.
 metadata:
-  version: "1.0.3"
+  version: "1.1.0"
 ---
 
-# agy-fast-mem Operator Skill (v1.0.3)
+# agy-fast-mem Operator Skill (v1.1.0)
 
 Use this skill whenever the user asks to inspect stats/token savings, outline/slice LSL/SLua/code files, search code + memory together, manage local AI memory, benchmark performance, configure settings, or roll back.
 
@@ -195,7 +195,11 @@ Use this skill whenever the user asks to inspect stats/token savings, outline/sl
 | "Save a lesson about ..." | MCP `memory_ops(ops:[{action:"lesson", symptom:"...", cause:"...", fix:"..."}])` |
 | "Update hand-off / mark memory idle" | MCP `memory_ops(ops:[{action:"handoff", status:"active|idle", goal:"...", next:[...], blockers:"..."}])` |
 | "Preview archiving old memory entries" | MCP `memory_ops(ops:[{action:"archive", all:true, olderThan:"90d", dryRun:true}])` |
+| "Sync / reindex INDEX.md with topic files" | MCP `memory_ops(ops:[{action:"reindex", dryRun:true}])` or CLI `agy-fast-mem reindex "<ws>" [--apply]` |
 | "Search archived memory for Z" | MCP `memory_ops(ops:[{action:"search", query:"Z", includeArchive:true}])` |
+| "Undo my last multi-file apply_edits batch" | CLI `agy-fast-mem undo-last [--list] [--dry-run] [--force]` |
+| "Scan workspace or staged git diff for secrets" | CLI `agy-fast-mem scan-secrets "<ws>" [--staged] [--exclude-tests]` |
+| "Check for or install agy-fast-mem updates" | CLI `agy-fast-mem update [--check]` |
 | "Run memory & plugin diagnostics" | CLI `agy-fast-mem doctor "<ws>"` |
 | "Benchmark agy-fast-mem on this workspace" | CLI `agy-fast-mem bench "<ws>"` (read-only) |
 | "Roll back to separate agy-fast + agy-mem" | CLI `agy-fast-mem rollback` |
@@ -216,9 +220,10 @@ enable_spill = true              # Spill overflow to ~/.gemini/cache/agy-fast-me
 stats_tracking = true            # Append live tool deltas to ~/.gemini/cache/agy-fast-mem/stats.jsonl
 ```
 
-### 2. Per-Workspace Search Excludes (`<workspace>/.agents/agy-fast-mem.toml`)
+### 2. Per-Workspace Overrides (`<workspace>/.agents/agy-fast-mem.toml`)
 ```toml
 ignore_globs = ["generated/**", "vendor/**"]
+# Optional safe overrides: max_output_bytes, stale_topic_days, stale_active_days, snapshot_max_chars
 ```
 
 ## Safety & Tier-1 Hygiene

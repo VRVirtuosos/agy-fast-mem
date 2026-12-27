@@ -4,6 +4,33 @@ All notable updates to **`agy-fast-mem`** are documented here in clear, plain En
 
 ---
 
+## v1.1.0 — Outliner & Glob Bug Fixes, Read-Only Git Hardening, Atomic `undo-last`, Self-Updater, `install.sh`, `reindex` & `scan-secrets`
+
+**Summary:** A major robustness, accuracy, and cross-platform release adding 1-line macOS/Linux installation, a pure-Rust SHA-256 self-updater, tamper-safe & secret-safe `undo-last` edit recovery, non-destructive memory `reindex`, standalone `scan-secrets` scanning, and fixing several real search, outliner, and security edge cases discovered during live dogfooding — all with **zero new MCP tools** and **zero new third-party crates**.
+
+### Bug Fixes & Security Hardening
+- **Zero-Directory `**/` Globbing, Windows `\` Slashes, `{a,b}` Braces & `path` Scoping (`src/search.rs`):** Fixed `batch_search(type:"glob")` so patterns like `src/**/*.rs` match both root-level `src/main.rs` and nested files, normalized Windows backslashes, added `{a,b,c}` brace expansion, honored `path` scoping on `glob`/`fuzzy` queries, and parallelized `type:"related"` across CPU cores via `rayon`.
+- **Strict Read-Only `git` Flag Guard + `blame`/`tag` (`src/search.rs`):** Hardened `batch_search(type:"git")` with per-subcommand read-only validation — blocking mutating flags like `git branch -D`, `git branch <name>`, `git tag <name>`, and `git diff --output=...` while adding read-only `git blame` and `git tag -l`.
+- **Multi-Line Signatures, Rust Char/Raw-String Balance & Python PEP-8 `def` (`src/outliners/`):**
+  - Fixed C-like outliners (`Rust`, `JS/TS`, `Go`, `C/C++`) so multi-line function signatures before `{` track their full body range instead of collapsing to 1 line, and added `#[test]` / `describe` / `it` / `test` test-block landmarks.
+  - Added strict single-char literal (`'{'`, `'\''`) and Rust raw-string (`r#"..."#`) tracking in both `outline_clike` and `check_brace_balance` so valid Rust code like `if c == '{'` never triggers false `unbalanced {}` warnings (while keeping Rust lifetimes `'a` untouched).
+  - Fixed Python `outline_python` for PEP-8 / Black multi-line `def (...) -> T:` headers and triple-quoted docstrings so functions never close prematurely before their body.
+- **`apply_edits` Duplicate-Path Guard (`src/edits.rs`):** Extended batch path deduplication across *both* `create` and `hunks` entries so two `hunks` entries targeting the same file abort atomically instead of silently overwriting the first edit.
+
+### New Features
+- **Tamper-Safe, Secret-Safe `undo-last` & `replaceAll` (`src/edits.rs`, `src/sha256.rs`):**
+  - Every non-dry-run `apply_edits` batch saves an atomic undo snapshot (last 5 kept in `~/.gemini/cache/agy-fast-mem/undo/`, preserving original raw CRLF/BOM bytes and recording whether created files existed before).
+  - Automatically **skips caching sensitive files** (`.env*`, `*.pem`, `*.key`, or files triggering `detect_secrets()`) and checks post-edit **pure-Rust SHA-256** hashes on `agy-fast-mem undo-last [--list] [--dry-run] [--force]` so manual user edits are never silently clobbered.
+  - Added optional `replaceAll: true` on `EditHunk` (honoring optional `startLine`/`endLine` scoping) for clean bulk renames.
+- **POSIX 1-Line Installer (`install.sh`):** Added SHA-256-verified `curl` / `wget` installer for macOS (`arm64`) and Linux (`x86_64`) with macOS quarantine cleanup, `--replace-legacy` / `--lazy` / `--tools=...` flags, and clear source-build fallback on other architectures.
+- **Built-In Self-Updater (`agy-fast-mem update [--check] [--force]`):** Pure-Rust SHA-256 verified GitHub Release updater with semver downgrade protection, live `--version` smoke test, Windows lock-safe binary rotation, and automatic preservation of existing `--lazy` / `--tools` MCP preferences.
+- **Non-Destructive Memory `reindex` (`memory_ops(action:"reindex")` / `agy-fast-mem reindex [ws] [--apply]`):** Refreshes stale `Last Updated` dates in `INDEX.md`, appends rows for orphaned topic `.md` files (never overwriting existing `Keywords` or `Covers` cells), and flags dead links — defaulting safely to dry-run preview.
+- **Standalone Secret Scanner (`agy-fast-mem scan-secrets [path] [--staged] [--exclude-tests] [--json]`):** Exposes our compiled single-pass `RegexSet` secret detector over any repo path or staged git diff (`--staged`), exiting `1` on findings for instant Git pre-commit / CI integration.
+- **Per-Workspace Config Overrides & Monorepo Snapshot (`src/config.rs`, `src/hooks.rs`):** Unified `Config::load_for_workspace(ws)` supports safe, clamped tuning overrides (`max_output_bytes`, `stale_topic_days`, `stale_active_days`, `snapshot_max_chars`) in `.agents/agy-fast-mem.toml` alongside `ignore_globs`, and detects `pnpm-ws` / `Rust-WS` monorepos in `SessionStart`.
+- **Node 24 Native GitHub Actions (`.github/workflows/`):** Upgraded CI and Release workflows to `actions/checkout@v7`, `actions/upload-artifact@v7`, and `actions/download-artifact@v8` with `fail-fast: false`.
+
+---
+
 ## v1.0.3 — Self-Documenting Tool Schemas, Ergonomic Field Aliases, MCP Parse Resilience & Consistent LSL Stats
 
 **Summary:** Quality-of-life and reliability improvements discovered during end-to-end live verification of every MCP tool, CLI command, and hook.
