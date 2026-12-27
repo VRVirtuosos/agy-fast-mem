@@ -5,8 +5,8 @@ pub mod slua;
 
 use crate::config::{load_workspace_ignore_globs, Config};
 use crate::paths::{
-    enforce_inline_cap, estimate_tokens, normalize_slashes, read_text_safe, SafeTextRead,
-    DEFAULT_MAX_FILE_BYTES,
+    enforce_inline_cap, estimate_tokens, normalize_slashes, read_text_safe, write_spill,
+    SafeTextRead, DEFAULT_MAX_FILE_BYTES,
 };
 use crate::stats::{record_event_if, CodeSampleMetric, StatEvent};
 use ignore::overrides::OverrideBuilder;
@@ -198,6 +198,69 @@ pub struct OutlineBatchResult {
     pub text: String,
 }
 
+fn is_minor_symbol_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "const" | "static" | "var" | "global" | "globals" | "import" | "field" | "type" | "prop" | "key"
+    )
+}
+
+fn format_outline_compact(fo: &FileOutline, mode: &str, drop_minor: bool, max_syms: Option<usize>) -> String {
+    let mut out = String::new();
+    let note = fo
+        .header_note
+        .as_deref()
+        .map(|n| format!(" | {n}"))
+        .unwrap_or_default();
+    out.push_str(&format!(
+        "=== {} [{}] ({} lines, ~{} tok{}) ===\n",
+        fo.path, fo.lang, fo.lines, fo.est_tokens, note
+    ));
+    for w in &fo.warnings {
+        out.push_str(&format!("  [WARN] {w}\n"));
+    }
+    if fo.symbols.is_empty() {
+        out.push_str("  (no structural symbols detected)\n");
+        return out;
+    }
+    let skeleton = mode.eq_ignore_ascii_case("skeleton");
+    let mut minor_omitted = 0usize;
+    let mut kept: Vec<&Symbol> = Vec::new();
+    for s in &fo.symbols {
+        if drop_minor && is_minor_symbol_kind(&s.kind) {
+            minor_omitted += 1;
+        } else {
+            kept.push(s);
+        }
+    }
+    let cap = max_syms.unwrap_or(kept.len());
+    let cap_omitted = kept.len().saturating_sub(cap);
+    for s in kept.into_iter().take(cap) {
+        if skeleton {
+            out.push_str(&format!(
+                "  L{:<4}-L{:<4} {} (~{} tok)\n",
+                s.start_line, s.end_line, s.signature, s.est_tokens
+            ));
+        } else {
+            out.push_str(&format!(
+                "  L{:<4}-L{:<4} [{}] {} (~{} tok)\n",
+                s.start_line, s.end_line, s.kind, s.name, s.est_tokens
+            ));
+        }
+    }
+    if minor_omitted > 0 || cap_omitted > 0 {
+        let mut parts = Vec::new();
+        if minor_omitted > 0 {
+            parts.push(format!("+{minor_omitted} minor"));
+        }
+        if cap_omitted > 0 {
+            parts.push(format!("+{cap_omitted} more in spill"));
+        }
+        out.push_str(&format!("  ... ({} symbol(s) compacted)\n", parts.join(", ")));
+    }
+    out
+}
+
 pub fn run_outline_batch(
     cwd: &Path,
     paths: &[String],
@@ -223,12 +286,12 @@ pub fn run_outline_batch(
     let mut lsl_raw = 0usize;
     let mut lsl_out = 0usize;
 
-    for (disp, res) in results {
+    for (disp, res) in &results {
         match res {
             Ok(fo) => {
                 files_ok += 1;
                 raw_bytes += fo.byte_len;
-                let formatted = format_outline(&fo, mode);
+                let formatted = format_outline(fo, mode);
                 if is_lsl_or_slua(&fo.lang) {
                     lsl_raw += fo.byte_len;
                     lsl_out += formatted.len();
@@ -242,8 +305,62 @@ pub fn run_outline_batch(
         }
     }
 
-    let (inline_text, spilled_bytes) =
-        enforce_inline_cap("quick_outline", &full_out, max_bytes, enable_spill);
+    // Adaptive multi-file packing when >=3 files exceed max_bytes: preserve 100% untouched full_out
+    // in spill, then compact minor/tail symbols so EVERY file gets its primary landmarks inline!
+    let (inline_text, spilled_bytes) = if files_ok >= 3 && full_out.len() > max_bytes {
+        let spill_note = if enable_spill {
+            match write_spill("quick_outline", &full_out) {
+                Some(p) => format!(
+                    "... [adaptively packed {files_ok} outlines to <= {max_bytes}B; full output ({} B) saved: {}]\n",
+                    full_out.len(),
+                    p.display()
+                ),
+                None => format!(
+                    "... [adaptively packed {files_ok} outlines to <= {max_bytes}B from {} B]\n",
+                    full_out.len()
+                ),
+            }
+        } else {
+            format!(
+                "... [adaptively packed {files_ok} outlines to <= {max_bytes}B from {} B]\n",
+                full_out.len()
+            )
+        };
+
+        let build_packed = |drop_minor: bool, max_syms: Option<usize>| -> String {
+            let mut s = String::new();
+            for (disp, res) in &results {
+                match res {
+                    Ok(fo) => {
+                        s.push_str(&format_outline_compact(fo, mode, drop_minor, max_syms));
+                        s.push('\n');
+                    }
+                    Err(e) => s.push_str(&format!("=== {disp} [ERROR] ===\n  {e}\n\n")),
+                }
+            }
+            s.push_str(&spill_note);
+            s
+        };
+
+        // Pass 1: drop minor symbol kinds (const/var/global/type/field)
+        let mut packed = build_packed(true, None);
+        // Pass 2: if still over budget, fairly cap symbols per file so every file appears inline
+        if packed.len() > max_bytes {
+            let budget_lines = max_bytes.saturating_sub(spill_note.len() + files_ok * 90) / 56;
+            let per_file_cap = (budget_lines / files_ok.max(1)).max(4);
+            packed = build_packed(true, Some(per_file_cap));
+        }
+        if packed.len() > max_bytes {
+            let (clamped, _) = enforce_inline_cap("quick_outline", &packed, max_bytes, false);
+            let sp = full_out.len().saturating_sub(clamped.len());
+            (clamped, sp)
+        } else {
+            let sp = full_out.len().saturating_sub(packed.len());
+            (packed, sp)
+        }
+    } else {
+        enforce_inline_cap("quick_outline", &full_out, max_bytes, enable_spill)
+    };
     let returned_bytes = inline_text.len();
     let saved_bytes = raw_bytes.saturating_sub(returned_bytes);
     let lsl_saved_bytes = lsl_raw.saturating_sub(lsl_out).min(saved_bytes);
@@ -280,7 +397,7 @@ pub fn run_outline_batch(
     OutlineBatchResult { text }
 }
 
-/// Comment- and string-aware `{ } / ( ) / [ ]` balance checker for C-family & LSL languages.
+/// Comment-, regex-, template-, and string-aware `{ } / ( ) / [ ]` balance checker for C-family & LSL languages.
 pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
     if !matches!(
         lang,
@@ -288,7 +405,8 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
     ) {
         return None;
     }
-    let allow_single_str = matches!(lang, "js" | "ts");
+    let is_js_ts = matches!(lang, "js" | "ts");
+    let allow_single_str = is_js_ts;
     let allow_backtick = matches!(lang, "js" | "ts" | "go");
     let is_rust = lang == "rs";
     let is_lsl = lang == "lsl";
@@ -299,9 +417,11 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
     let mut in_block_comment = false;
     let mut str_delim: Option<char> = None;
     let mut raw_hashes: Option<usize> = None;
+    let mut tpl_expr_stack: Vec<i32> = Vec::new();
 
     for line in content.lines() {
         let chars: Vec<char> = line.chars().collect();
+        let mut can_start_regex = true;
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
@@ -334,13 +454,28 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
             }
 
             if let Some(delim) = str_delim {
-                if c == '\\' && delim != '`' {
+                let allow_esc = !(delim == '`' && lang == "go");
+                if c == '\\' && allow_esc {
+                    i += 2;
+                    continue;
+                }
+                if is_js_ts && delim == '`' && c == '$' && next == Some('{') {
+                    tpl_expr_stack.push(curly);
+                    curly += 1;
+                    str_delim = None;
+                    can_start_regex = true;
                     i += 2;
                     continue;
                 }
                 if c == delim {
                     str_delim = None;
+                    can_start_regex = false;
                 }
+                i += 1;
+                continue;
+            }
+
+            if c.is_whitespace() {
                 i += 1;
                 continue;
             }
@@ -353,6 +488,13 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
                 i += 2;
                 continue;
             }
+            if is_js_ts && c == '/' && can_start_regex {
+                if let Some(after) = clike::try_skip_js_regex(&chars, i) {
+                    can_start_regex = false;
+                    i = after;
+                    continue;
+                }
+            }
             if is_rust {
                 if let Some((h, after)) = clike::match_rust_raw_string_start(&chars, i) {
                     raw_hashes = Some(h);
@@ -362,6 +504,7 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
             }
             if allow_char_lit && c == '\'' {
                 if let Some(after) = clike::match_char_literal(&chars, i) {
+                    can_start_regex = false;
                     i = after;
                     continue;
                 }
@@ -373,16 +516,71 @@ pub fn check_brace_balance(lang: &str, content: &str) -> Option<String> {
             }
 
             match c {
-                '{' => curly += 1,
-                '}' => curly -= 1,
-                '(' => paren += 1,
-                ')' => paren -= 1,
-                '[' => bracket += 1,
-                ']' => bracket -= 1,
-                _ => {}
-            }
-            if curly < 0 {
-                return Some("unbalanced `}` (extra closing brace)".into());
+                '{' => {
+                    curly += 1;
+                    can_start_regex = true;
+                }
+                '}' => {
+                    curly -= 1;
+                    if curly < 0 {
+                        return Some("unbalanced `}` (extra closing brace)".into());
+                    }
+                    if is_js_ts && tpl_expr_stack.last().copied() == Some(curly) {
+                        tpl_expr_stack.pop();
+                        str_delim = Some('`');
+                        i += 1;
+                        continue;
+                    }
+                    can_start_regex = true;
+                }
+                '(' => {
+                    paren += 1;
+                    can_start_regex = true;
+                }
+                ')' => {
+                    paren -= 1;
+                    can_start_regex = false;
+                }
+                '[' => {
+                    bracket += 1;
+                    can_start_regex = true;
+                }
+                ']' => {
+                    bracket -= 1;
+                    can_start_regex = false;
+                }
+                _ => {
+                    if is_js_ts {
+                        if c.is_ascii_alphabetic() || c == '_' || c == '$' {
+                            let start = i;
+                            while i < chars.len()
+                                && (chars[i].is_ascii_alphanumeric()
+                                    || chars[i] == '_'
+                                    || chars[i] == '$')
+                            {
+                                i += 1;
+                            }
+                            let word: String = chars[start..i].iter().collect();
+                            can_start_regex = clike::is_js_regex_preceder_kw(&word);
+                            continue;
+                        }
+                        if c.is_ascii_digit() {
+                            while i < chars.len()
+                                && (chars[i].is_ascii_alphanumeric() || chars[i] == '.')
+                            {
+                                i += 1;
+                            }
+                            can_start_regex = false;
+                            continue;
+                        }
+                        if c == '=' && next == Some('>') {
+                            can_start_regex = true;
+                            i += 2;
+                            continue;
+                        }
+                        can_start_regex = clike::is_js_regex_preceder_char(c);
+                    }
+                }
             }
             i += 1;
         }

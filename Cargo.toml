@@ -1,6 +1,6 @@
 [package]
 name = "agy-fast-mem"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "Unified single-binary Rust MCP, hooks, and CLI engine for Google Antigravity combining in-process ripgrep code acceleration, first-class LSL/SLua + 18-language outlining, atomic edits, and local Markdown AI memory."
 license = "MIT"

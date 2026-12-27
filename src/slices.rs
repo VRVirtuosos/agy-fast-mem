@@ -4,7 +4,7 @@ use crate::outliners::{
 };
 use crate::paths::{
     enforce_inline_cap, estimate_tokens, normalize_slashes, read_text_safe, unix_now_secs,
-    SafeTextRead, DEFAULT_MAX_FILE_BYTES,
+    write_spill, SafeTextRead, DEFAULT_MAX_FILE_BYTES,
 };
 use crate::stats::{record_event_if, StatEvent};
 use serde::Deserialize;
@@ -194,7 +194,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
         }
     }
 
-    let mut full_out = String::new();
+    let mut blocks: Vec<String> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     let mut raw_bytes = 0usize;
     let mut lsl_raw_bytes = 0usize;
@@ -255,7 +255,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
                 if is_lsl_or_slua(lang) {
                     lsl_out_bytes += block.len();
                 }
-                full_out.push_str(&block);
+                blocks.push(block);
             }
             Err(e) => errors.push(e),
         }
@@ -282,23 +282,101 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
                 if is_lsl_or_slua(lang) {
                     lsl_out_bytes += formatted.len();
                 }
-                full_out.push_str(&formatted);
-                full_out.push('\n');
+                blocks.push(format!("{formatted}\n"));
             }
             Err(e) => errors.push(e),
         }
     }
 
+    let mut err_block = String::new();
     if !errors.is_empty() {
-        full_out.push_str("--- Warnings / Errors ---\n");
+        err_block.push_str("--- Warnings / Errors ---\n");
         for e in errors {
-            full_out.push_str(&format!("  ! {e}\n"));
+            err_block.push_str(&format!("  ! {e}\n"));
         }
-        full_out.push('\n');
+        err_block.push('\n');
     }
 
-    let (inline, spilled_bytes) =
-        enforce_inline_cap("read_slices", &full_out, max_bytes, cfg.enable_spill);
+    let mut full_out = blocks.concat();
+    full_out.push_str(&err_block);
+
+    // Fair multi-slice inline budgeting: when >=2 blocks overflow `max_bytes`, preserve 100% untouched
+    // `full_out` in spill while giving every requested block a fair share (preventing slice starvation!).
+    let (inline, spilled_bytes) = if blocks.len() >= 2 && full_out.len() > max_bytes {
+        let spill_note = if cfg.enable_spill {
+            match write_spill("read_slices", &full_out) {
+                Some(p) => format!(
+                    "... [fair-budgeted {} slices to <= {max_bytes}B; full output ({} B) saved: {}]\n",
+                    blocks.len(),
+                    full_out.len(),
+                    p.display()
+                ),
+                None => format!(
+                    "... [fair-budgeted {} slices to <= {max_bytes}B from {} B]\n",
+                    blocks.len(),
+                    full_out.len()
+                ),
+            }
+        } else {
+            format!(
+                "... [fair-budgeted {} slices to <= {max_bytes}B from {} B]\n",
+                blocks.len(),
+                full_out.len()
+            )
+        };
+
+        let avail = max_bytes.saturating_sub(spill_note.len() + err_block.len() + 32);
+        let base_share = (avail / blocks.len()).max(350);
+        let mut small_used = 0usize;
+        let mut big_count = 0usize;
+        for b in &blocks {
+            if b.len() <= base_share {
+                small_used += b.len();
+            } else {
+                big_count += 1;
+            }
+        }
+        let big_share = avail
+            .saturating_sub(small_used)
+            .checked_div(big_count)
+            .map_or(base_share, |q| q.max(350));
+
+        let mut fair_out = String::new();
+        for b in &blocks {
+            if b.len() <= big_share {
+                fair_out.push_str(b);
+            } else {
+                let trim_note = format!(
+                    "  ... [trimmed {} B; inspect full slice in spill file]\n\n",
+                    b.len().saturating_sub(big_share)
+                );
+                let lim = big_share.saturating_sub(trim_note.len()).min(b.len());
+                let mut cut = lim;
+                while cut > 0 && !b.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let slice = &b[..cut];
+                let safe = match slice.rfind('\n') {
+                    Some(nl) if nl > 40 => &slice[..=nl],
+                    _ => slice,
+                };
+                fair_out.push_str(safe);
+                fair_out.push_str(&trim_note);
+            }
+        }
+        fair_out.push_str(&err_block);
+        fair_out.push_str(&spill_note);
+        if fair_out.len() > max_bytes {
+            let (clamped, _) = enforce_inline_cap("read_slices", &fair_out, max_bytes, false);
+            let sp = full_out.len().saturating_sub(clamped.len());
+            (clamped, sp)
+        } else {
+            let sp = full_out.len().saturating_sub(fair_out.len());
+            (fair_out, sp)
+        }
+    } else {
+        enforce_inline_cap("read_slices", &full_out, max_bytes, cfg.enable_spill)
+    };
     let returned_bytes = inline.len();
     let saved_bytes = raw_bytes.saturating_sub(returned_bytes);
     let lsl_saved_bytes = lsl_raw_bytes.saturating_sub(lsl_out_bytes).min(saved_bytes);

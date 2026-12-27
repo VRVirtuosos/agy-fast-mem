@@ -218,21 +218,97 @@ pub fn match_rust_raw_string_start(chars: &[char], i: usize) -> Option<(usize, u
     }
 }
 
+/// Checks if a JS/TS regex literal can start at `chars[i] == '/'` based on the previous token.
+/// Explicitly excludes `<` so JSX/TSX closing tags (`<span>a</span><span>b</span>`) are NEVER
+/// misparsed as regex literals!
+pub fn is_js_regex_preceder_char(c: char) -> bool {
+    matches!(
+        c,
+        '(' | '[' | '{' | ',' | ';' | ':' | '=' | '!' | '&' | '|' | '?' | '+' | '-' | '*' | '%' | '^' | '~'
+    )
+}
+
+pub fn is_js_regex_preceder_kw(word: &str) -> bool {
+    matches!(
+        word,
+        "return"
+            | "case"
+            | "throw"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "in"
+            | "of"
+            | "instanceof"
+            | "new"
+            | "yield"
+            | "await"
+            | "else"
+            | "do"
+    )
+}
+
+/// Attempts to skip a single-line JS/TS regex literal `/pattern/flags` starting at `chars[i] == '/'`.
+/// Handles `\/` escapes and `[...]` character classes (e.g. `/[/"]/g`). Returns index after closing `/flags`
+/// or `None` if no closing `/` exists on this line (defensive fallback to division).
+pub fn try_skip_js_regex(chars: &[char], i: usize) -> Option<usize> {
+    if chars.get(i) != Some(&'/') {
+        return None;
+    }
+    let next = chars.get(i + 1).copied()?;
+    if next == '/' || next == '*' {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut in_class = false;
+    while j < chars.len() {
+        let ch = chars[j];
+        if ch == '\\' {
+            j += 2;
+            continue;
+        }
+        if ch == '[' && !in_class {
+            in_class = true;
+            j += 1;
+            continue;
+        }
+        if ch == ']' && in_class {
+            in_class = false;
+            j += 1;
+            continue;
+        }
+        if ch == '/' && !in_class {
+            let mut end = j + 1;
+            while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            return Some(end);
+        }
+        j += 1;
+    }
+    None
+}
+
 fn brace_delta_line(
     line: &str,
     lang: &str,
     in_block: &mut bool,
     raw_hashes: &mut Option<usize>,
+    in_backtick: &mut bool,
+    tpl_expr_stack: &mut Vec<i32>,
+    cur_depth: i32,
 ) -> (i32, i32) {
     let allow_single = matches!(lang, "js" | "ts" | "php");
     let allow_bt = matches!(lang, "js" | "ts" | "go");
+    let is_js_ts = matches!(lang, "js" | "ts");
     let is_rust = lang == "rs";
     let allow_char_lit = matches!(lang, "rs" | "go" | "c" | "cpp" | "cs" | "java" | "kt");
     let allow_hash_comment = lang == "php";
     let chars: Vec<char> = line.chars().collect();
     let mut opens = 0i32;
     let mut closes = 0i32;
-    let mut str_d: Option<char> = None;
+    let mut str_d: Option<char> = if *in_backtick { Some('`') } else { None };
+    let mut can_start_regex = true;
     let mut i = 0;
 
     while i < chars.len() {
@@ -266,13 +342,33 @@ fn brace_delta_line(
         }
 
         if let Some(d) = str_d {
-            if c == '\\' && d != '`' {
+            let allow_esc = !(d == '`' && lang == "go");
+            if c == '\\' && allow_esc {
+                i += 2;
+                continue;
+            }
+            if is_js_ts && d == '`' && c == '$' && next == Some('{') {
+                let eff_d = cur_depth + opens - closes;
+                tpl_expr_stack.push(eff_d);
+                opens += 1;
+                str_d = None;
+                *in_backtick = false;
+                can_start_regex = true;
                 i += 2;
                 continue;
             }
             if c == d {
                 str_d = None;
+                if d == '`' {
+                    *in_backtick = false;
+                }
+                can_start_regex = false;
             }
+            i += 1;
+            continue;
+        }
+
+        if c.is_whitespace() {
             i += 1;
             continue;
         }
@@ -288,6 +384,13 @@ fn brace_delta_line(
             i += 2;
             continue;
         }
+        if is_js_ts && c == '/' && can_start_regex {
+            if let Some(after) = try_skip_js_regex(&chars, i) {
+                can_start_regex = false;
+                i = after;
+                continue;
+            }
+        }
         if is_rust {
             if let Some((h, after)) = match_rust_raw_string_start(&chars, i) {
                 *raw_hashes = Some(h);
@@ -297,19 +400,66 @@ fn brace_delta_line(
         }
         if allow_char_lit && c == '\'' {
             if let Some(after) = match_char_literal(&chars, i) {
+                can_start_regex = false;
                 i = after;
                 continue;
             }
         }
         if c == '"' || (c == '\'' && allow_single) || (c == '`' && allow_bt) {
             str_d = Some(c);
+            if c == '`' {
+                *in_backtick = true;
+            }
             i += 1;
             continue;
         }
         if c == '{' {
             opens += 1;
-        } else if c == '}' {
+            can_start_regex = true;
+            i += 1;
+            continue;
+        }
+        if c == '}' {
             closes += 1;
+            if is_js_ts {
+                let eff_d = cur_depth + opens - closes;
+                if tpl_expr_stack.last().copied() == Some(eff_d) {
+                    tpl_expr_stack.pop();
+                    str_d = Some('`');
+                    *in_backtick = true;
+                    i += 1;
+                    continue;
+                }
+            }
+            can_start_regex = true;
+            i += 1;
+            continue;
+        }
+        if is_js_ts && (c.is_ascii_alphabetic() || c == '_' || c == '$') {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            can_start_regex = is_js_regex_preceder_kw(&word);
+            continue;
+        }
+        if is_js_ts && c.is_ascii_digit() {
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '.') {
+                i += 1;
+            }
+            can_start_regex = false;
+            continue;
+        }
+        if is_js_ts {
+            if c == '=' && next == Some('>') {
+                can_start_regex = true;
+                i += 2;
+                continue;
+            }
+            can_start_regex = is_js_regex_preceder_char(c);
         }
         i += 1;
     }
@@ -355,17 +505,28 @@ pub fn outline_clike(lang: &str, lines: &[&str]) -> Vec<Symbol> {
     let mut depth = 0i32;
     let mut in_block = false;
     let mut raw_hashes: Option<usize> = None;
+    let mut in_backtick = false;
+    let mut tpl_expr_stack: Vec<i32> = Vec::new();
 
     for (idx, &raw_line) in lines.iter().enumerate() {
         let line_no = idx + 1;
         let trimmed = raw_line.trim();
         let was_in_block = in_block;
         let was_in_raw = raw_hashes.is_some();
-        let (opens, closes) = brace_delta_line(raw_line, lang, &mut in_block, &mut raw_hashes);
+        let was_in_bt = in_backtick;
+        let (opens, closes) = brace_delta_line(
+            raw_line,
+            lang,
+            &mut in_block,
+            &mut raw_hashes,
+            &mut in_backtick,
+            &mut tpl_expr_stack,
+            depth,
+        );
 
         // Advance any pending multi-line signature waiting for `{`
         if let Some((ps_idx, base_d, waited)) = pending_sym {
-            if !was_in_block && !was_in_raw {
+            if !was_in_block && !was_in_raw && !was_in_bt {
                 if opens > 0 {
                     symbols[ps_idx].signature =
                         collapse_multiline_sig(lines, symbols[ps_idx].start_line, line_no);
@@ -393,6 +554,7 @@ pub fn outline_clike(lang: &str, lines: &[&str]) -> Vec<Symbol> {
             }
         } else if !was_in_block
             && !was_in_raw
+            && !was_in_bt
             && !trimmed.is_empty()
             && !trimmed.starts_with("//")
             && !trimmed.starts_with('*')

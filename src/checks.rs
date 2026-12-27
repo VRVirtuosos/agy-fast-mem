@@ -95,6 +95,40 @@ fn read_stream_capped<R: Read>(mut reader: R, cap: usize) -> String {
     text
 }
 
+fn is_progress_noise(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("Compiling ")
+        || t.starts_with("Downloading ")
+        || t.starts_with("Downloaded ")
+        || t.starts_with("Locking ")
+        || t.starts_with("Checking ")
+        || t.starts_with("Finished ")
+        || (t.starts_with("test ") && t.ends_with("... ok"))
+        || t.starts_with("✔ ")
+        || t.starts_with("✓ ")
+        || t.starts_with("PASS ")
+        || t.starts_with("ok ")
+}
+
+fn is_failure_anchor(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("error")
+        || low.contains("failed")
+        || low.contains("panic")
+        || low.contains("exception")
+        || low.contains("assert")
+        || low.contains("traceback")
+        || low.contains("syntaxerror")
+        || low.contains("typeerror")
+        || low.contains("referenceerror")
+        || low.contains("fatal")
+        || low.contains("denied")
+        || low.contains("timed out")
+        || low.contains("not ok ")
+        || line.contains('✖')
+        || line.contains("FAIL ")
+}
+
 fn compact_lines(text: &str, passed: bool) -> String {
     let lines: Vec<&str> = text
         .lines()
@@ -104,16 +138,91 @@ fn compact_lines(text: &str, passed: bool) -> String {
     if lines.is_empty() {
         return "(no output)".into();
     }
-    let take_n = if passed { 6 } else { 24 };
-    if lines.len() <= take_n {
+    if passed {
+        let take_n = 6;
+        return if lines.len() <= take_n {
+            lines.join("\n")
+        } else {
+            lines[lines.len() - take_n..].join("\n")
+        };
+    }
+    if lines.len() <= 24 {
         return lines.join("\n");
     }
-    if passed {
-        lines[lines.len() - take_n..].join("\n")
+
+    // Failure-first compaction: drop passing/progress noise, then keep -1/+4 context windows
+    // around every error/panic/fail anchor (preserving `--> file:line` and compiler carets!).
+    let filtered: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !is_progress_noise(l))
+        .collect();
+    let work = if filtered.is_empty() { &lines } else { &filtered };
+    if work.len() <= 28 {
+        let dropped = lines.len().saturating_sub(work.len());
+        return if dropped > 0 {
+            format!(
+                "[filtered {dropped} passing/progress line(s)]\n{}",
+                work.join("\n")
+            )
+        } else {
+            work.join("\n")
+        };
+    }
+
+    let mut keep = vec![false; work.len()];
+    let mut found_anchor = false;
+    for (idx, line) in work.iter().enumerate() {
+        if is_failure_anchor(line) {
+            found_anchor = true;
+            let lo = idx.saturating_sub(1);
+            let hi = (idx + 4).min(work.len() - 1);
+            for slot in &mut keep[lo..=hi] {
+                *slot = true;
+            }
+        }
+    }
+    if !found_anchor {
+        let head = work[..6.min(work.len())].join("\n");
+        let tail = work[work.len().saturating_sub(18)..].join("\n");
+        return format!(
+            "{head}\n... ({} middle lines omitted) ...\n{tail}",
+            work.len().saturating_sub(24)
+        );
+    }
+
+    // Always include final 6 summary lines (e.g. `test result: FAILED...`)
+    let tail_start = work.len().saturating_sub(6);
+    for slot in &mut keep[tail_start..] {
+        *slot = true;
+    }
+
+    let mut selected: Vec<String> = Vec::new();
+    let mut omitted_in_gap = 0usize;
+    for (idx, &line) in work.iter().enumerate() {
+        if keep[idx] {
+            if omitted_in_gap > 0 && !selected.is_empty() {
+                selected.push(format!("... ({omitted_in_gap} line(s) omitted) ..."));
+                omitted_in_gap = 0;
+            }
+            if selected.len() >= 32 {
+                let rem = work.len().saturating_sub(idx);
+                selected.push(format!("... ({rem} trailing line(s) omitted) ..."));
+                break;
+            }
+            selected.push(line.to_string());
+        } else {
+            omitted_in_gap += 1;
+        }
+    }
+    let noise_dropped = lines.len().saturating_sub(work.len());
+    if noise_dropped > 0 {
+        format!(
+            "[failure-first: filtered {noise_dropped} passing/progress line(s)]\n{}",
+            selected.join("\n")
+        )
     } else {
-        let head = lines[..6.min(lines.len())].join("\n");
-        let tail = lines[lines.len().saturating_sub(18)..].join("\n");
-        format!("{head}\n... ({} middle lines omitted) ...\n{tail}", lines.len() - 24)
+        selected.join("\n")
     }
 }
 

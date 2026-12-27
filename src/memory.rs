@@ -1,18 +1,17 @@
 use crate::config::Config;
 use crate::paths::{
-    atomic_write_str, days_since_iso, estimate_tokens, extract_iso_date, extract_links_header,
-    find_project_memory_dir, global_memory_dir, list_md_files, list_md_files_with_archive,
-    read_clean, today_iso, MemoryFile,
+    atomic_write_str, canonicalize_nearest, days_since_iso, estimate_tokens, extract_iso_date,
+    extract_links_header, extract_md_links, find_project_memory_dir, global_memory_dir,
+    list_md_files, list_md_files_with_archive, parse_frontmatter, path_is_inside, read_clean,
+    today_iso, MemoryFile,
 };
 use crate::secrets::detect_secrets;
 use crate::stats::{record_event, StatEvent};
-use regex::Regex;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 pub const LIMIT_INDEX: usize = 60;
 pub const LIMIT_ACTIVE: usize = 40;
@@ -66,6 +65,8 @@ pub struct SectionDoc {
     pub lines: Vec<String>,
     pub file_chars: usize,
     pub related_links: Vec<String>,
+    tags_lower: Vec<String>,
+    is_deprecated: bool,
     raw_lower: String,
     heading_lower: String,
     file_lower: String,
@@ -251,17 +252,24 @@ fn detect_fence_marker(trimmed: &str) -> Option<(char, usize)> {
     }
 }
 
-/// Splits Markdown content into sections, properly ignoring `# comments` inside fenced code blocks.
+/// Splits Markdown content into sections, skipping optional YAML frontmatter (while keeping
+/// exact 1-based line numbers) and ignoring `# comments` inside fenced code blocks.
 pub fn split_sections(
     scope: &str,
     file: &str,
     full_path: &str,
     content: &str,
 ) -> Vec<SectionDoc> {
+    let fm = parse_frontmatter(content);
+    let tags_lower = fm.tags;
+    let is_deprecated = fm.status.is_some_and(|s| {
+        s.eq_ignore_ascii_case("deprecated") || s.eq_ignore_ascii_case("superseded")
+    });
+
     let mut sections = Vec::new();
     let mut cur_heading = "(top)".to_string();
     let mut cur_level = 0usize;
-    let mut cur_start = 1usize;
+    let mut cur_start = fm.body_start_idx + 1;
     let mut cur_lines: Vec<String> = Vec::new();
     let mut active_fence: Option<(char, usize)> = None;
 
@@ -297,6 +305,8 @@ pub fn split_sections(
             lines,
             file_chars,
             related_links: related_links.clone(),
+            tags_lower: tags_lower.clone(),
+            is_deprecated,
             raw_lower,
             heading_lower,
             file_lower,
@@ -305,7 +315,7 @@ pub fn split_sections(
         });
     };
 
-    for (i, line) in content.lines().enumerate() {
+    for (i, line) in content.lines().enumerate().skip(fm.body_start_idx) {
         let trimmed = line.trim_start();
 
         if let Some((f_char, f_len)) = active_fence {
@@ -335,13 +345,20 @@ pub fn split_sections(
 
         if heading_level > 0 && trimmed.len() > heading_level + 1 {
             if !cur_lines.is_empty() {
-                flush(
-                    &mut sections,
-                    cur_heading,
-                    cur_level,
-                    cur_start,
-                    std::mem::take(&mut cur_lines),
-                );
+                let only_blank_top = cur_level == 0
+                    && cur_heading == "(top)"
+                    && cur_lines.iter().all(|l| l.trim().is_empty());
+                if only_blank_top {
+                    cur_lines.clear();
+                } else {
+                    flush(
+                        &mut sections,
+                        cur_heading,
+                        cur_level,
+                        cur_start,
+                        std::mem::take(&mut cur_lines),
+                    );
+                }
             }
             cur_heading = trimmed[heading_level..].trim().to_string();
             cur_level = heading_level;
@@ -567,6 +584,10 @@ pub fn run_search(
             let substr_hit = doc.raw_lower.contains(q.as_str());
             let file_hit = doc.file_lower.contains(q.as_str());
             let head_hit = doc.heading_lower.contains(q.as_str());
+            let tag_hit = doc
+                .tags_lower
+                .iter()
+                .any(|t| t == q || t.contains(q.as_str()));
 
             let mut fuzzy_tf = 0.0f64;
             if exact_tf == 0.0 && !substr_hit && q.len() >= 4 {
@@ -585,7 +606,7 @@ pub fn run_search(
                 fuzzy_tf
             };
 
-            if eff_tf > 0.0 || file_hit || head_hit {
+            if eff_tf > 0.0 || file_hit || head_hit || tag_hit {
                 matched_terms += 1;
                 let doc_freq = df.get(q).copied().unwrap_or(1) as f64;
                 let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
@@ -600,6 +621,9 @@ pub fn run_search(
                 if file_hit {
                     score += 3.0;
                 }
+                if tag_hit {
+                    score += 4.0;
+                }
             }
         }
 
@@ -611,6 +635,9 @@ pub fn run_search(
         }
         if !phrase.is_empty() && doc.raw_lower.contains(&phrase) {
             score += 4.0;
+        }
+        if doc.is_deprecated {
+            score *= 0.5;
         }
         scored.push((score, idx));
     }
@@ -754,19 +781,147 @@ fn normalize_symptom(s: &str) -> String {
         .join(" ")
 }
 
-fn has_duplicate_symptom(content: &str, symptom_norm: &str) -> bool {
-    for line in content.lines() {
-        let t = line.trim();
-        if let Some(start) = t.find("**") {
-            let rest = &t[start + 2..];
-            if let Some(end) = rest.find("**") {
-                if normalize_symptom(&rest[..end]) == symptom_norm {
-                    return true;
-                }
-            }
+const LESSON_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "from", "that", "this", "when", "into", "only", "after",
+    "before", "while", "where", "have", "has", "not", "are", "was", "were", "can", "will",
+    "should", "always", "never", "use", "using", "used", "via", "causes", "cause", "fix",
+    "fixed", "error", "bug", "issue", "fail", "fails", "failed", "instead", "make", "sure",
+    "must", "need", "needs", "check", "file", "files", "returns", "return", "returned",
+];
+
+fn lesson_meaningful_tokens(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .filter(|t| t.len() >= 3 && !LESSON_STOPWORDS.contains(t))
+        .map(String::from)
+        .collect()
+}
+
+fn lesson_numeric_tokens(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty() && t.bytes().any(|b| b.is_ascii_digit()))
+        .map(String::from)
+        .collect()
+}
+
+fn normalize_discriminator(tok: &str) -> &str {
+    match tok {
+        "production" => "prod",
+        "darwin" => "macos",
+        _ => tok,
+    }
+}
+
+fn has_conflicting_discriminators(a: &str, b: &str) -> bool {
+    // 1. Different numeric tokens (e.g. port 3000 vs 8080, HTTP 502 vs 504, v1 vs v2)
+    let nums_a = lesson_numeric_tokens(a);
+    let nums_b = lesson_numeric_tokens(b);
+    if (!nums_a.is_empty() || !nums_b.is_empty()) && nums_a != nums_b {
+        return true;
+    }
+
+    // 2. Conflicting environment / platform / architecture discriminators
+    let toks_a: HashSet<&str> = a
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let toks_b: HashSet<&str> = b
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let low_a: HashSet<String> = toks_a.into_iter().map(|t| t.to_ascii_lowercase()).collect();
+    let low_b: HashSet<String> = toks_b.into_iter().map(|t| t.to_ascii_lowercase()).collect();
+
+    const GROUPS: &[&[&str]] = &[
+        &["beta", "prod", "production", "staging"],
+        &["windows", "linux", "macos", "darwin", "unix"],
+        &["primary", "replica", "standby"],
+        &["client", "server"],
+        &["lsl", "slua", "luau"],
+    ];
+
+    for group in GROUPS {
+        let ga: HashSet<&str> = group
+            .iter()
+            .filter(|&&k| low_a.contains(k))
+            .map(|&k| normalize_discriminator(k))
+            .collect();
+        let gb: HashSet<&str> = group
+            .iter()
+            .filter(|&&k| low_b.contains(k))
+            .map(|&k| normalize_discriminator(k))
+            .collect();
+        if !ga.is_empty() && !gb.is_empty() && ga != gb {
+            return true;
         }
     }
     false
+}
+
+fn jaccard_similar(a: &str, b: &str, min_jaccard: f64, min_shared: usize) -> bool {
+    if has_conflicting_discriminators(a, b) {
+        return false;
+    }
+    let ta = lesson_meaningful_tokens(a);
+    let tb = lesson_meaningful_tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let shared = ta.intersection(&tb).count();
+    if shared < min_shared {
+        return false;
+    }
+    let union = ta.len() + tb.len() - shared;
+    if union == 0 {
+        return false;
+    }
+    (shared as f64 / union as f64) >= min_jaccard
+}
+
+fn parse_lesson_bullet(line: &str) -> Option<(String, String)> {
+    let t = line.trim();
+    let start = t.find("**")?;
+    let rest = &t[start + 2..];
+    let end = rest.find("**")?;
+    let sym = rest[..end].trim().to_string();
+    if sym.is_empty() {
+        return None;
+    }
+    let after = rest[end + 2..].trim();
+    let after_arrow = after
+        .strip_prefix("->")
+        .or_else(|| after.strip_prefix('→'))
+        .unwrap_or(after)
+        .trim();
+    let cause = after_arrow
+        .split("->")
+        .next()
+        .unwrap_or(after_arrow)
+        .split('→')
+        .next()
+        .unwrap_or(after_arrow)
+        .trim()
+        .to_string();
+    Some((sym, cause))
+}
+
+fn find_similar_lesson(existing: &str, sym: &str, cause: &str) -> Option<(String, bool)> {
+    let sym_norm = normalize_symptom(sym);
+    let cand_combined = format!("{sym} {cause}");
+    for line in existing.lines() {
+        let Some((ex_sym, ex_cause)) = parse_lesson_bullet(line) else {
+            continue;
+        };
+        if normalize_symptom(&ex_sym) == sym_norm {
+            return Some((ex_sym, true));
+        }
+        let ex_combined = format!("{ex_sym} {ex_cause}");
+        if jaccard_similar(&ex_combined, &cand_combined, 0.75, 3) {
+            return Some((ex_sym, false));
+        }
+    }
+    None
 }
 
 fn refresh_last_updated(content: &str, today: &str) -> String {
@@ -775,7 +930,13 @@ fn refresh_last_updated(content: &str, today: &str) -> String {
         .lines()
         .map(|line| {
             let low = line.to_lowercase();
-            if !updated && low.contains("last updated:") {
+            let trim_low = low.trim_start();
+            if !updated
+                && (low.contains("last updated:")
+                    || trim_low.starts_with("updated:")
+                    || trim_low.starts_with("last_updated:")
+                    || trim_low.starts_with("last-updated:"))
+            {
                 if let Some(old_dt) = extract_iso_date(line) {
                     updated = true;
                     return line.replacen(old_dt, today, 1);
@@ -823,9 +984,13 @@ pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Re
 
     let existing =
         read_clean(&target).unwrap_or_else(|| project_lessons_md(&proj_name, &today));
-    let sym_norm = normalize_symptom(sym);
-    if has_duplicate_symptom(&existing, &sym_norm) {
-        return Ok(format!("Already recorded (duplicate symptom): **{sym}**"));
+    if let Some((matched_sym, exact)) = find_similar_lesson(&existing, sym, cau) {
+        if exact {
+            return Ok(format!("Already recorded (duplicate symptom): **{sym}**"));
+        }
+        return Ok(format!(
+            "Already recorded (similar lesson exists: **{matched_sym}**): **{sym}**"
+        ));
     }
 
     let mut next_body = refresh_last_updated(&existing, &today);
@@ -1065,17 +1230,46 @@ pub fn cmd_archive(
     Ok(out_lines.join("\n"))
 }
 
-fn link_target_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\[[^\]]*\]\(([^)#\s]+\.md)\)").expect("valid link regex"))
-}
-
-fn date_meta_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:Last updated|Verified|Updated):\s*(20\d{2}-\d{2}-\d{2})")
-            .expect("valid date regex")
-    })
+fn has_recognized_active_status(content: &str) -> bool {
+    let fm = parse_frontmatter(content);
+    let check_tok = |raw: &str| -> bool {
+        let tok = raw
+            .trim()
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        matches!(
+            tok.as_str(),
+            "active"
+                | "idle"
+                | "in_progress"
+                | "in-progress"
+                | "wip"
+                | "open"
+                | "blocked"
+                | "paused"
+                | "done"
+                | "complete"
+                | "completed"
+        )
+    };
+    if let Some(st) = fm.status {
+        if check_tok(st) {
+            return true;
+        }
+    }
+    for line in content.lines().skip(fm.body_start_idx).take(12) {
+        let trimmed = line.trim();
+        let low = trimmed.to_lowercase();
+        if let Some(rest) = low.strip_prefix("status:") {
+            if check_tok(rest) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn check_store_with_stale(
@@ -1089,6 +1283,22 @@ pub fn check_store_with_stale(
         return (stats, issues);
     }
 
+    let store_canon = canonicalize_nearest(dir);
+    let workspace_canon = if label == "project"
+        && dir.file_name().and_then(|s| s.to_str()) == Some("memory")
+        && dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            == Some(".agents")
+    {
+        dir.parent()
+            .and_then(|p| p.parent())
+            .map(canonicalize_nearest)
+    } else {
+        None
+    };
+
     let index_path = dir.join("INDEX.md");
     let index_text = read_clean(&index_path);
     if index_text.is_none() {
@@ -1100,15 +1310,16 @@ pub fn check_store_with_stale(
     }
 
     if let Some(ref idx) = index_text {
-        for cap in link_target_re().captures_iter(idx) {
-            let target = &cap[1];
-            if target.starts_with("http://")
-                || target.starts_with("https://")
-                || target.starts_with("file://")
-            {
-                continue;
-            }
-            if !dir.join(target).exists() {
+        for target in extract_md_links(idx) {
+            let cand = dir.join(&target);
+            let cand_c = canonicalize_nearest(&cand);
+            if !path_is_inside(&cand_c, &store_canon) {
+                issues.push(CheckIssue {
+                    severity: "error".into(),
+                    scope: label.into(),
+                    msg: format!("INDEX.md link escapes memory store: {target}"),
+                });
+            } else if !cand_c.exists() {
                 issues.push(CheckIssue {
                     severity: "error".into(),
                     scope: label.into(),
@@ -1164,8 +1375,24 @@ pub fn check_store_with_stale(
             });
         }
 
+        let base_dir = f.full_path.parent().unwrap_or(dir);
         for target in extract_links_header(&content) {
-            if !dir.join(&target).is_file() {
+            let cand = if base_dir.join(&target).exists() {
+                base_dir.join(&target)
+            } else {
+                dir.join(&target)
+            };
+            let cand_c = canonicalize_nearest(&cand);
+            if !path_is_inside(&cand_c, &store_canon) {
+                issues.push(CheckIssue {
+                    severity: "error".into(),
+                    scope: label.into(),
+                    msg: format!(
+                        "Links: target `{target}` in {} escapes memory store",
+                        f.rel_name
+                    ),
+                });
+            } else if !cand_c.is_file() {
                 issues.push(CheckIssue {
                     severity: "error".into(),
                     scope: label.into(),
@@ -1174,9 +1401,111 @@ pub fn check_store_with_stale(
             }
         }
 
+        // Full ICM "Walk Test" verification of inline Markdown links across all topic files & ACTIVE.md
         if f.rel_name != "INDEX.md" {
-            if let Some(cap_dt) = date_meta_re().captures(&content) {
-                if let Some(age) = days_since_iso(&cap_dt[1]) {
+            for target in extract_md_links(&content) {
+                let has_sep = target.contains('/') || target.contains('\\');
+                let is_sibling_md =
+                    !has_sep && !target.starts_with("..") && target.to_ascii_lowercase().ends_with(".md");
+                if is_sibling_md {
+                    let cand = if base_dir.join(&target).exists() {
+                        base_dir.join(&target)
+                    } else {
+                        dir.join(&target)
+                    };
+                    let cand_c = canonicalize_nearest(&cand);
+                    if !path_is_inside(&cand_c, &store_canon) || !cand_c.is_file() {
+                        issues.push(CheckIssue {
+                            severity: "error".into(),
+                            scope: label.into(),
+                            msg: format!("Broken sibling link `{target}` in {}", f.rel_name),
+                        });
+                    }
+                } else if has_sep || target.starts_with("..") {
+                    let cand = base_dir.join(&target);
+                    let cand_c = canonicalize_nearest(&cand);
+                    let in_store = path_is_inside(&cand_c, &store_canon);
+                    let in_ws = workspace_canon
+                        .as_ref()
+                        .is_some_and(|wc| path_is_inside(&cand_c, wc));
+
+                    // Also support clean workspace-root-relative links (e.g. `src/main.rs`) when not using `..`
+                    let ws_rel_ok = if !target.starts_with("..") {
+                        workspace_canon.as_ref().is_some_and(|wc| {
+                            let w_cand = canonicalize_nearest(&wc.join(&target));
+                            path_is_inside(&w_cand, wc) && w_cand.exists()
+                        })
+                    } else {
+                        false
+                    };
+
+                    if ws_rel_ok {
+                        continue;
+                    }
+                    if !in_store && !in_ws {
+                        issues.push(CheckIssue {
+                            severity: "warn".into(),
+                            scope: label.into(),
+                            msg: format!(
+                                "Relative link `{target}` in {} escapes workspace/memory store",
+                                f.rel_name
+                            ),
+                        });
+                    } else if !cand_c.exists() {
+                        issues.push(CheckIssue {
+                            severity: "warn".into(),
+                            scope: label.into(),
+                            msg: format!("Broken relative link `{target}` in {}", f.rel_name),
+                        });
+                    }
+                }
+            }
+        }
+
+        if f.rel_name.eq_ignore_ascii_case("ACTIVE.md") && !has_recognized_active_status(&content) {
+            issues.push(CheckIssue {
+                severity: "warn".into(),
+                scope: label.into(),
+                msg: "ACTIVE.md is missing a recognized Status: (ACTIVE or IDLE)".into(),
+            });
+        }
+
+        if f.rel_name.eq_ignore_ascii_case("lessons-and-gotchas.md") {
+            let bullets: Vec<(usize, String)> = content
+                .lines()
+                .enumerate()
+                .filter_map(|(li, l)| parse_lesson_bullet(l).map(|(s, _)| (li + 1, s)))
+                .take(120)
+                .collect();
+            let mut dup_warns = 0usize;
+            'dup_outer: for i in 0..bullets.len() {
+                for j in (i + 1)..bullets.len() {
+                    let (l1, s1) = &bullets[i];
+                    let (l2, s2) = &bullets[j];
+                    if normalize_symptom(s1) == normalize_symptom(s2)
+                        || jaccard_similar(s1, s2, 0.80, 3)
+                    {
+                        issues.push(CheckIssue {
+                            severity: "warn".into(),
+                            scope: label.into(),
+                            msg: format!(
+                                "Possible duplicate lesson in lessons-and-gotchas.md: L{l1} & L{l2} (\"{s1}\" ~ \"{s2}\")"
+                            ),
+                        });
+                        dup_warns += 1;
+                        if dup_warns >= 5 {
+                            break 'dup_outer;
+                        }
+                    }
+                }
+            }
+        }
+
+        if f.rel_name != "INDEX.md"
+            && !(f.rel_name.eq_ignore_ascii_case("ACTIVE.md") && is_active_idle(&content))
+        {
+            if let Some(dt) = extract_verified_date(&content) {
+                if let Some(age) = days_since_iso(dt) {
                     if age > stale_days {
                         issues.push(CheckIssue {
                             severity: "warn".into(),
@@ -1250,9 +1579,27 @@ pub fn check_memory_file_sanity(path: &Path, content: &str) -> Vec<String> {
         warnings.push(format!("{name} is {line_count} lines (cap {cap})"));
     }
     if let Some(dir) = path.parent() {
+        let dir_c = canonicalize_nearest(dir);
         for target in extract_links_header(content) {
-            if !dir.join(&target).is_file() {
+            let cand_c = canonicalize_nearest(&dir.join(&target));
+            if !path_is_inside(&cand_c, &dir_c) {
+                warnings.push(format!(
+                    "Links: target `{target}` in {name} escapes memory folder"
+                ));
+            } else if !cand_c.is_file() {
                 warnings.push(format!("broken Links: target `{target}` in {name}"));
+            }
+        }
+        for target in extract_md_links(content) {
+            if !target.contains('/')
+                && !target.contains('\\')
+                && !target.starts_with("..")
+                && target.to_ascii_lowercase().ends_with(".md")
+            {
+                let cand_c = canonicalize_nearest(&dir.join(&target));
+                if !path_is_inside(&cand_c, &dir_c) || !cand_c.is_file() {
+                    warnings.push(format!("broken sibling link `{target}` in {name}"));
+                }
             }
         }
     }
@@ -1262,7 +1609,11 @@ pub fn check_memory_file_sanity(path: &Path, content: &str) -> Vec<String> {
 // --- Zero-regex SessionStart compression & scanning helpers ---
 
 pub fn extract_verified_date(content: &str) -> Option<&str> {
-    for line in content.lines().take(25) {
+    let fm = parse_frontmatter(content);
+    if let Some(dt) = fm.updated {
+        return Some(dt);
+    }
+    for line in content.lines().skip(fm.body_start_idx).take(25) {
         let low = line.to_lowercase();
         if let Some(pos) = low.find("last updated:") {
             if let Some(dt) = extract_iso_date(&line[pos + "last updated:".len()..]) {
@@ -1274,12 +1625,30 @@ pub fn extract_verified_date(content: &str) -> Option<&str> {
                 return Some(dt);
             }
         }
+        if let Some(pos) = low.find("updated:") {
+            if let Some(dt) = extract_iso_date(&line[pos + "updated:".len()..]) {
+                return Some(dt);
+            }
+        }
     }
     None
 }
 
 pub fn is_active_idle(text: &str) -> bool {
-    for line in text.lines().take(12) {
+    let fm = parse_frontmatter(text);
+    if let Some(st) = fm.status {
+        let tok = st
+            .trim()
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !tok.is_empty() {
+            return tok == "idle";
+        }
+    }
+    for line in text.lines().skip(fm.body_start_idx).take(12) {
         let trimmed = line.trim();
         let low = trimmed.to_lowercase();
         if let Some(rest) = low.strip_prefix("status:") {
@@ -1297,7 +1666,11 @@ pub fn is_active_idle(text: &str) -> bool {
 }
 
 pub fn extract_active_updated(text: &str) -> Option<&str> {
-    for line in text.lines().take(12) {
+    let fm = parse_frontmatter(text);
+    if let Some(dt) = fm.updated {
+        return Some(dt);
+    }
+    for line in text.lines().skip(fm.body_start_idx).take(12) {
         let trimmed = line.trim();
         let low = trimmed.to_lowercase();
         if let Some(rest) = low.strip_prefix("updated:") {
@@ -1470,12 +1843,18 @@ pub fn format_active_markdown(
     if trimmed.is_empty() || is_active_idle(trimmed) {
         return None;
     }
+    let fm = parse_frontmatter(trimmed);
     let stale_tag = extract_active_updated(trimmed)
         .and_then(days_since_iso)
         .filter(|&age| age > stale_active_days)
         .map(|age| format!(" [STALE HAND-OFF: {age}d old — confirm with user before resuming]"))
         .unwrap_or_default();
-    let clipped: String = trimmed.lines().take(40).collect::<Vec<_>>().join("\n");
+    let clipped: String = trimmed
+        .lines()
+        .skip(fm.body_start_idx)
+        .take(40)
+        .collect::<Vec<_>>()
+        .join("\n");
     Some(format!("### Active Hand-Off ({proj_name}){stale_tag}\n{clipped}"))
 }
 
@@ -1488,6 +1867,7 @@ pub fn format_active_compact(
     if trimmed.is_empty() || is_active_idle(trimmed) {
         return None;
     }
+    let fm = parse_frontmatter(trimmed);
     let updated = extract_active_updated(trimmed);
     let stale_tag = updated
         .and_then(days_since_iso)
@@ -1501,7 +1881,7 @@ pub fn format_active_compact(
     let mut fallback_lines: Vec<String> = Vec::new();
     let mut cur_section = "";
 
-    for line in trimmed.lines() {
+    for line in trimmed.lines().skip(fm.body_start_idx) {
         let t = line.trim();
         if t.is_empty() || t.starts_with("# ") {
             continue;
@@ -1678,25 +2058,125 @@ pub fn build_memory_sections(
     (sections, warnings)
 }
 
+const GENERIC_DIRTY_TOKENS: &[&str] = &[
+    "src", "lib", "test", "tests", "spec", "specs", "docs", "doc", "public", "static", "assets",
+    "backend", "frontend", "scripts", "script", "index", "main", "mod", "readme", "package",
+    "cargo", "config", "utils", "util", "helpers", "helper", "types", "common", "shared", "dist",
+    "build", "target", "lock", "json", "toml", "yaml", "yml", "html", "css", "scss", "txt",
+];
+
+fn extract_dirty_path_tokens(dirty_paths: &[String]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for p in dirty_paths {
+        for seg in p.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if seg.is_empty() {
+                continue;
+            }
+            let low = seg.to_ascii_lowercase();
+            if low.len() >= 4 && !GENERIC_DIRTY_TOKENS.contains(&low.as_str()) {
+                out.insert(low);
+            }
+            // Also split camelCase / PascalCase boundaries (e.g. `DemoDoor` -> `demo`, `door`)
+            let mut word = String::new();
+            let mut prev_lower = false;
+            for ch in seg.chars() {
+                if ch.is_ascii_uppercase() && prev_lower && !word.is_empty() {
+                    let wlow = word.to_ascii_lowercase();
+                    if wlow.len() >= 4 && !GENERIC_DIRTY_TOKENS.contains(&wlow.as_str()) {
+                        out.insert(wlow);
+                    }
+                    word.clear();
+                }
+                word.push(ch);
+                prev_lower = ch.is_ascii_lowercase();
+            }
+            if !word.is_empty() {
+                let wlow = word.to_ascii_lowercase();
+                if wlow.len() >= 4 && !GENERIC_DIRTY_TOKENS.contains(&wlow.as_str()) {
+                    out.insert(wlow);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Annotates up to 2 compact `P:<proj>(...)` `INDEX.md` topic rows matching dirty git paths
+/// with a tiny `*` marker on the filename (`topic.md* | ...`), adding 0..2 bytes total.
+pub fn annotate_index_with_dirty_paths(section: &str, dirty_paths: &[String]) -> String {
+    if dirty_paths.is_empty() {
+        return section.to_string();
+    }
+    let dirty_tokens = extract_dirty_path_tokens(dirty_paths);
+    if dirty_tokens.is_empty() {
+        return section.to_string();
+    }
+    let lines: Vec<&str> = section.lines().collect();
+    if lines.len() <= 1 {
+        return section.to_string();
+    }
+
+    let mut scores: Vec<(usize, usize)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate().skip(1) {
+        let mut row_tokens: HashSet<String> = HashSet::new();
+        for tok in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let low = tok.to_ascii_lowercase();
+            if low.len() >= 4 && !GENERIC_DIRTY_TOKENS.contains(&low.as_str()) {
+                row_tokens.insert(low);
+            }
+        }
+        let hits = row_tokens.intersection(&dirty_tokens).count();
+        if hits > 0 {
+            scores.push((hits, idx));
+        }
+    }
+    if scores.is_empty() {
+        return section.to_string();
+    }
+    scores.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let starred: HashSet<usize> = scores.into_iter().take(2).map(|(_, i)| i).collect();
+
+    let mut out = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.into_iter().enumerate() {
+        if starred.contains(&idx) {
+            if let Some(pipe) = line.find(" | ") {
+                out.push(format!("{}*{}", &line[..pipe], &line[pipe..]));
+            } else {
+                out.push(format!("{line}*"));
+            }
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out.join("\n")
+}
+
 fn derive_topic_meta(file_name: &str, content: &str) -> (String, String, String) {
+    let fm = parse_frontmatter(content);
     let mut title = String::new();
-    let mut headings: Vec<String> = Vec::new();
-    for line in content.lines() {
+    let mut headings: Vec<String> = fm.tags.into_iter().take(5).collect();
+    let had_fm_tags = !headings.is_empty();
+    for line in content.lines().skip(fm.body_start_idx) {
         let t = line.trim();
         if let Some(h1) = t.strip_prefix("# ") {
             if title.is_empty() {
                 title = h1.trim().chars().take(65).collect();
             }
-        } else if let Some(h2) = t.strip_prefix("## ") {
-            let clean: String = h2
-                .trim()
-                .to_lowercase()
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
-                .collect();
-            for tok in clean.split_whitespace().take(2) {
-                if tok.len() >= 3 && !headings.contains(&tok.to_string()) && headings.len() < 5 {
-                    headings.push(tok.to_string());
+        } else if !had_fm_tags {
+            if let Some(h2) = t.strip_prefix("## ") {
+                let clean: String = h2
+                    .trim()
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
+                    .collect();
+                for tok in clean.split_whitespace().take(2) {
+                    if tok.len() >= 3
+                        && !headings.contains(&tok.to_string())
+                        && headings.len() < 5
+                    {
+                        headings.push(tok.to_string());
+                    }
                 }
             }
         }

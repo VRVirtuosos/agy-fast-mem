@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::memory::build_memory_sections;
+use crate::memory::{annotate_index_with_dirty_paths, build_memory_sections};
 use crate::secrets::{detect_secrets, is_memory_path};
 use crate::stats::{record_event, StatEvent};
 use serde_json::{json, Value};
@@ -36,7 +36,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     )
 }
 
-fn run_git_status_summary(workspace: &Path) -> Option<String> {
+fn run_git_status_summary(workspace: &Path) -> Option<(String, Vec<String>)> {
     if !workspace.join(".git").exists() {
         return None;
     }
@@ -64,6 +64,7 @@ fn run_git_status_summary(workspace: &Path) -> Option<String> {
     let mut branch = String::new();
     let mut modified = 0usize;
     let mut untracked = 0usize;
+    let mut dirty_paths: Vec<String> = Vec::new();
     for (idx, line) in stdout.lines().enumerate() {
         if idx == 0 && line.starts_with("## ") {
             let b = line.trim_start_matches("## ").trim();
@@ -75,19 +76,37 @@ fn run_git_status_summary(workspace: &Path) -> Option<String> {
         } else if !line.trim().is_empty() {
             modified += 1;
         }
+        if line.len() > 3 && dirty_paths.len() < 40 {
+            let p = line[3..].trim().trim_matches('"');
+            let clean = p.rsplit(" -> ").next().unwrap_or(p);
+            if !clean.is_empty() {
+                dirty_paths.push(clean.to_string());
+            }
+        }
     }
     if branch.is_empty() {
         return None;
     }
-    if modified == 0 && untracked == 0 {
-        Some(format!("git:{branch} (clean)"))
+    let summary = if modified == 0 && untracked == 0 {
+        format!("git:{branch} (clean)")
     } else {
-        Some(format!("git:{branch} (mod:{modified}, new:{untracked})"))
-    }
+        format!("git:{branch} (mod:{modified}, new:{untracked})")
+    };
+    Some((summary, dirty_paths))
+}
+
+fn is_regular_non_symlink_file(p: &Path) -> bool {
+    fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
 }
 
 /// Builds a compact, deterministic (UTF-16 sorted) workspace snapshot strictly capped at `<= max_chars`.
-pub fn build_workspace_snapshot(workspace: &Path, max_chars: usize) -> Option<String> {
+/// Returns `(snapshot_text, dirty_git_paths)` using zero extra git spawns.
+pub fn build_workspace_snapshot_with_dirty(
+    workspace: &Path,
+    max_chars: usize,
+) -> Option<(String, Vec<String>)> {
     if !workspace.is_dir() {
         return None;
     }
@@ -95,8 +114,10 @@ pub fn build_workspace_snapshot(workspace: &Path, max_chars: usize) -> Option<St
         return None;
     };
     let mut dirs: Vec<String> = Vec::new();
+    let mut dir_paths: Vec<(String, PathBuf)> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     let mut markers: Vec<&'static str> = Vec::new();
+    let mut ctx_paths: Vec<String> = Vec::new();
 
     for ent in entries.flatten() {
         let name = ent.file_name().to_string_lossy().to_string();
@@ -108,15 +129,21 @@ pub fn build_workspace_snapshot(workspace: &Path, max_chars: usize) -> Option<St
         {
             continue;
         }
-        let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        let is_dir = ft.is_dir();
         let low = name.to_lowercase();
         if is_dir {
             if low == "lsl" && !markers.contains(&"LSL") {
                 markers.push("LSL");
             }
             dirs.push(format!("{name}/"));
+            dir_paths.push((name, ent.path()));
         } else {
-            if low == "package.json" && !markers.contains(&"Node") {
+            if low == "context.md" && ft.is_file() {
+                ctx_paths.push(name.clone());
+            } else if low == "package.json" && !markers.contains(&"Node") {
                 markers.push("Node");
             } else if low == "pnpm-workspace.yaml" && !markers.contains(&"pnpm-ws") {
                 markers.push("pnpm-ws");
@@ -144,9 +171,20 @@ pub fn build_workspace_snapshot(workspace: &Path, max_chars: usize) -> Option<St
 
     // Deterministic UTF-16 code-unit sort (locale-independent)
     dirs.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    dir_paths.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     files.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
 
-    let git_str = run_git_status_summary(workspace).unwrap_or_else(|| "git:none".into());
+    // Check up to 12 top-level subdirectories for regular (non-symlink) `CONTEXT.md` files (<0.3ms)
+    for (dname, dpath) in dir_paths.iter().take(12) {
+        let cand = dpath.join("CONTEXT.md");
+        if is_regular_non_symlink_file(&cand) {
+            ctx_paths.push(format!("{dname}/CONTEXT.md"));
+        }
+    }
+    ctx_paths.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+
+    let (git_str, dirty_paths) =
+        run_git_status_summary(workspace).unwrap_or_else(|| ("git:none".into(), Vec::new()));
     let ws_name = workspace
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -161,11 +199,18 @@ pub fn build_workspace_snapshot(workspace: &Path, max_chars: usize) -> Option<St
     let remaining = 18usize.saturating_sub(top_items.len());
     top_items.extend(files.into_iter().take(remaining));
 
+    let ctx_line = if ctx_paths.is_empty() {
+        String::new()
+    } else {
+        let shown: Vec<String> = ctx_paths.into_iter().take(4).collect();
+        format!("\nCtx: {}", shown.join(", "))
+    };
+
     let raw = format!(
-        "WS:{ws_name} ({git_str}{stack_str})\nTop: {}",
+        "WS:{ws_name} ({git_str}{stack_str})\nTop: {}{ctx_line}",
         top_items.join(", ")
     );
-    Some(truncate_chars(&raw, max_chars))
+    Some((truncate_chars(&raw, max_chars), dirty_paths))
 }
 
 /// Renders the exact unified `SessionStart` systemMessage (100% read-only, zero regex).
@@ -186,7 +231,7 @@ pub fn build_session_start_message(
     let snap_cap = cfg.snapshot_max_chars;
 
     let snap_handle = if include_snapshot {
-        primary_ws.map(|ws| thread::spawn(move || build_workspace_snapshot(&ws, snap_cap)))
+        primary_ws.map(|ws| thread::spawn(move || build_workspace_snapshot_with_dirty(&ws, snap_cap)))
     } else {
         None
     };
@@ -194,7 +239,14 @@ pub fn build_session_start_message(
     let (mut sections, warnings) = build_memory_sections(workspace_roots, &cfg, format_override);
 
     if let Some(handle) = snap_handle {
-        if let Ok(Some(snap)) = handle.join() {
+        if let Ok(Some((snap, dirty_paths))) = handle.join() {
+            if compact && !dirty_paths.is_empty() {
+                for sec in &mut sections {
+                    if sec.starts_with("P:") {
+                        *sec = annotate_index_with_dirty_paths(sec, &dirty_paths);
+                    }
+                }
+            }
             sections.insert(0, snap);
         }
     }
