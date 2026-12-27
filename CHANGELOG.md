@@ -4,6 +4,23 @@ All notable updates to **`agy-fast-mem`** are documented here in clear, plain En
 
 ---
 
+## v1.3.1 — Real-World Dogfood Polish: Windows `cmd /S /C` Quoting, Spill-Footer Preservation & Ergonomic Memory Paths
+
+**Summary:** Fixes **4 real-world bugs** and **4 ergonomic rough edges** uncovered during live end-to-end dogfooding of `v1.3.0` on Windows and real multi-language workspaces — keeping the exact same **6 MCP tools (`3,446 B` schemas)** and **zero new dependencies**.
+
+### Bug Fixes
+- **Windows `run_checks` & Hook Quoted-Command Execution (`src/checks.rs`, `src/install.rs`):** Switched Windows shell execution from `Command::new("cmd").args(["/c", cmd])` (which caused Rust to apply MSVC `\"` escaping that `cmd.exe` does not unescape) to `cmd /S /C` via `std::os::windows::process::CommandExt::raw_arg`. Inline commands with quoted arguments containing spaces (such as `node -e "for (let i = 0; ...)"` or `powershell -NoProfile -Command "..."`) now execute cleanly without argument splitting or syntax errors.
+- **Spill-File Path Preservation Under Tight `maxBytes` (`src/paths.rs`, `src/outliners/mod.rs`, `src/slices.rs`):** Added `clamp_preserving_footer()` and used it in both adaptive multi-file `quick_outline` packing and fair multi-slice `read_slices` budgeting so clamping slightly oversized packed outputs never truncates off the spill-file path footer. Also fixed the compacted-symbol wording (`+N more symbol(s) compacted; full outline in spill`) and added a clean trailing newline to `enforce_inline_cap` so `[Stats: ...]` always starts on its own line.
+- **Workspace-Relative Memory Paths in `memory_ops` (`src/paths.rs`):** `resolve_memory_file` now resolves workspace-relative paths like `.agents/memory/<topic>.md` against the target `workspace` (in addition to bare filenames and absolute paths) while preserving strict canonical `path_is_inside` containment checks and accurate `local/` / `archive/` scopes.
+- **Clean Display Paths Without Windows `\\?\` Verbatim Prefix (`src/paths.rs`, `src/memory.rs`):** Added `display_path()` and `strip_win_verbatim_path()` so `SessionStart` (`P:<project>(...)`), `init`, `lesson`, `handoff`, `reindex`, `archive`, and spill paths render clean Windows paths (`D:\...`) instead of raw `\\?\D:\...` prefixes, and fixed `find_project_memory_dir`'s home-directory boundary comparison on Windows.
+
+### Ergonomics & Hygiene
+- **Consistent `lesson` Deduplication & `check` Parity (`src/memory.rs`):** `find_similar_lesson` now checks both symptom Jaccard (`>= 0.80`) and combined `symptom + cause` Jaccard (`>= 0.75`) — guarded by full combined discriminator checks (numeric tokens + env/platform pairs) — so `lesson` never appends a near-duplicate that `check` would immediately flag.
+- **Batch-Aware Multi-File Memory Walk-Test Sanity (`src/edits.rs`, `src/memory.rs`):** Deferred `apply_edits` memory link validation until after Phase 1 builds the planned file batch (`check_memory_file_sanity_with_planned`), eliminating false `[SANITY WARN] broken sibling link` alerts when creating interlinked memory topics together in one atomic batch.
+- **Forgiving CLI & MCP Inputs (`src/main.rs`, `src/search.rs`, `src/mcp.rs`, `src/memory.rs`):** Added `--workspace` / `-w` / `--cwd` flag support across CLI commands plus explicit directory validation in `doctor` (preventing cryptic OS error 267 on invalid flags); allowed `batch_search.exclude` and `memory_ops.handoff.next` to accept either a single string or an array of strings (plus comma-separated exclude globs); and expanded `handoff --status` to accept `in_progress` / `wip` / `open` / `done` cleanly alongside `active` / `idle`.
+
+---
+
 ## v1.3.0 — ICM Memory Intelligence, JS/TS Regex & Template Parser Fix & 6 Telemetry-Driven Token Optimizations
 
 **Summary:** Upgrades `agy-fast-mem` with **11 zero-bloat improvements** — combining 5 memory-intelligence & parser upgrades inspired by modern Interpreted Context Methodology (ICM) practices with 6 token/speed optimizations discovered through real-world live telemetry — keeping the exact same **6 MCP tools** (`<= 5.5 KB` schemas), **zero new third-party crates**, and **zero extra always-on tokens** on normal repositories.

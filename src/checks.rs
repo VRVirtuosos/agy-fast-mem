@@ -262,7 +262,15 @@ pub fn run_single_check(cmd_spec: &CheckCmd, default_cwd: &Path) -> CheckOutcome
 
     let mut proc_cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
-        c.args(["/c", &cmd_spec.command]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // `/S /C "..."` strips strictly the single outer quote pair so embedded quotes
+            // (e.g. `node -e "console.log('ok')"` or `powershell -Command "..."`) pass intact.
+            c.arg("/S")
+                .arg("/C")
+                .raw_arg(format!("\"{}\"", cmd_spec.command.trim()));
+        }
         c
     } else {
         let mut c = Command::new("sh");

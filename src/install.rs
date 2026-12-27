@@ -725,7 +725,13 @@ fn run_shell_hook(plugin_dir: &Path, command: &str, stdin_json: &str) -> Result<
     let t0 = Instant::now();
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
-        c.args(["/c", command]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.arg("/S")
+                .arg("/C")
+                .raw_arg(format!("\"{}\"", command.trim()));
+        }
         c
     } else {
         let mut c = Command::new("sh");

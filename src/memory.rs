@@ -1,9 +1,9 @@
 use crate::config::Config;
 use crate::paths::{
-    atomic_write_str, canonicalize_nearest, days_since_iso, estimate_tokens, extract_iso_date,
-    extract_links_header, extract_md_links, find_project_memory_dir, global_memory_dir,
-    list_md_files, list_md_files_with_archive, parse_frontmatter, path_is_inside, read_clean,
-    today_iso, MemoryFile,
+    atomic_write_str, canonicalize_nearest, days_since_iso, display_path, estimate_tokens,
+    extract_iso_date, extract_links_header, extract_md_links, find_project_memory_dir,
+    global_memory_dir, list_md_files, list_md_files_with_archive, normalize_path_key,
+    parse_frontmatter, path_is_inside, read_clean, strip_win_verbatim_path, today_iso, MemoryFile,
 };
 use crate::secrets::detect_secrets;
 use crate::stats::{record_event, StatEvent};
@@ -723,7 +723,9 @@ pub fn run_search(
 }
 
 pub fn cmd_init(workspace: &Path) -> Result<String, String> {
-    let ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let ws = strip_win_verbatim_path(
+        fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()),
+    );
     let mem_dir = ws.join(".agents").join("memory");
     let proj_name = ws
         .file_name()
@@ -732,7 +734,7 @@ pub fn cmd_init(workspace: &Path) -> Result<String, String> {
     let today = today_iso();
 
     fs::create_dir_all(&mem_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", mem_dir.display()))?;
+        .map_err(|e| format!("Failed creating {}: {e}", display_path(&mem_dir)))?;
 
     let write_if_missing = |name: &str, content: String| -> Result<(), String> {
         let fp = mem_dir.join(name);
@@ -759,7 +761,7 @@ pub fn cmd_init(workspace: &Path) -> Result<String, String> {
         }
     }
 
-    Ok(format!("Initialized project memory at {}", mem_dir.display()))
+    Ok(format!("Initialized project memory at {}", display_path(&mem_dir)))
 }
 
 fn require_project_mem_dir(workspace: &Path) -> Result<PathBuf, String> {
@@ -917,7 +919,10 @@ fn find_similar_lesson(existing: &str, sym: &str, cause: &str) -> Option<(String
             return Some((ex_sym, true));
         }
         let ex_combined = format!("{ex_sym} {ex_cause}");
-        if jaccard_similar(&ex_combined, &cand_combined, 0.75, 3) {
+        if !has_conflicting_discriminators(&ex_combined, &cand_combined)
+            && (jaccard_similar(&ex_sym, sym, 0.80, 3)
+                || jaccard_similar(&ex_combined, &cand_combined, 0.75, 3))
+        {
             return Some((ex_sym, false));
         }
     }
@@ -1001,7 +1006,7 @@ pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Re
     next_body.push('\n');
 
     atomic_write_str(&target, &next_body)?;
-    Ok(format!("Recorded lesson in {}:\n  {entry}", target.display()))
+    Ok(format!("Recorded lesson in {}:\n  {entry}", display_path(&target)))
 }
 
 pub fn cmd_handoff(
@@ -1012,9 +1017,16 @@ pub fn cmd_handoff(
     blockers: Option<&str>,
 ) -> Result<String, String> {
     let st_low = status.trim().to_lowercase();
-    if st_low != "active" && st_low != "idle" {
-        return Err("Invalid --status value. Expected `active` or `idle`.".into());
-    }
+    let canonical_status = match st_low.as_str() {
+        "active" | "open" => "ACTIVE",
+        "in_progress" | "in-progress" | "wip" => "IN_PROGRESS",
+        "idle" | "done" | "complete" | "completed" | "closed" | "none" => "IDLE",
+        _ => {
+            return Err(
+                "Invalid --status value. Expected `active`, `in_progress`, or `idle`.".into(),
+            );
+        }
+    };
 
     let mem_dir = require_project_mem_dir(workspace)?;
     let proj_name = mem_dir
@@ -1025,14 +1037,14 @@ pub fn cmd_handoff(
         .unwrap_or_else(|| "project".into());
     let today = today_iso();
 
-    let body = if st_low == "idle" {
+    let body = if canonical_status == "IDLE" {
         format!(
             "# Active Hand-Off ({proj_name})\nStatus: IDLE\nUpdated: {today}\n\n- No active mid-task checklist.\n"
         )
     } else {
         let mut lines = vec![
             format!("# Active Hand-Off ({proj_name})"),
-            "Status: ACTIVE".to_string(),
+            format!("Status: {canonical_status}"),
             format!("Updated: {today}"),
             String::new(),
         ];
@@ -1077,8 +1089,8 @@ pub fn cmd_handoff(
     atomic_write_str(&target, &body)?;
     Ok(format!(
         "Updated {} -> Status: {} ({} lines)",
-        target.display(),
-        if st_low == "idle" { "IDLE" } else { "ACTIVE" },
+        display_path(&target),
+        canonical_status,
         body.lines().count()
     ))
 }
@@ -1214,7 +1226,7 @@ pub fn cmd_archive(
 
         out_lines.push(format!(
             "Archived {moved_entries} entry(ies) from {rel_name} -> {} (older than {older_than_days}d)",
-            dest.display()
+            display_path(&dest)
         ));
     }
 
@@ -1561,7 +1573,13 @@ pub fn run_check(workspace: &Path) -> CheckReport {
 }
 
 /// Fast `<1ms` post-edit memory sanity helper for `apply_edits`.
-pub fn check_memory_file_sanity(path: &Path, content: &str) -> Vec<String> {
+/// Fast (<1 ms) post-edit memory hygiene check that also recognizes sibling files
+/// being created/edited in the same atomic `apply_edits` batch (`planned_keys`).
+pub fn check_memory_file_sanity_with_planned(
+    path: &Path,
+    content: &str,
+    planned_keys: &HashSet<String>,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     let name = path
         .file_name()
@@ -1580,13 +1598,16 @@ pub fn check_memory_file_sanity(path: &Path, content: &str) -> Vec<String> {
     }
     if let Some(dir) = path.parent() {
         let dir_c = canonicalize_nearest(dir);
+        let exists_or_planned = |p: &Path| -> bool {
+            p.is_file() || planned_keys.contains(&normalize_path_key(p))
+        };
         for target in extract_links_header(content) {
             let cand_c = canonicalize_nearest(&dir.join(&target));
             if !path_is_inside(&cand_c, &dir_c) {
                 warnings.push(format!(
                     "Links: target `{target}` in {name} escapes memory folder"
                 ));
-            } else if !cand_c.is_file() {
+            } else if !exists_or_planned(&cand_c) {
                 warnings.push(format!("broken Links: target `{target}` in {name}"));
             }
         }
@@ -1597,7 +1618,7 @@ pub fn check_memory_file_sanity(path: &Path, content: &str) -> Vec<String> {
                 && target.to_ascii_lowercase().ends_with(".md")
             {
                 let cand_c = canonicalize_nearest(&dir.join(&target));
-                if !path_is_inside(&cand_c, &dir_c) || !cand_c.is_file() {
+                if !path_is_inside(&cand_c, &dir_c) || !exists_or_planned(&cand_c) {
                     warnings.push(format!("broken sibling link `{target}` in {name}"));
                 }
             }
@@ -2011,13 +2032,13 @@ pub fn build_memory_sections(
                     let rows = compress_index_md(p_trimmed);
                     sections.push(format!(
                         "P:{proj_name}({}):\n{}",
-                        mem_dir.display(),
+                        display_path(&mem_dir),
                         rows.join("\n")
                     ));
                 } else {
                     sections.push(format!(
                         "### Project Memory Index: {proj_name} ({})\n{p_trimmed}",
-                        mem_dir.display()
+                        display_path(&mem_dir)
                     ));
                 }
                 warnings.extend(quick_health_scan(
@@ -2301,7 +2322,7 @@ pub fn cmd_reindex(workspace: &Path, dry_run: bool) -> Result<String, String> {
     let prefix = if dry_run { "[DRY RUN] " } else { "" };
     let mut msg = format!(
         "{prefix}Memory Reindex ({}): {} date(s) refreshed, {} orphan(s) added, {} dead link(s) flagged",
-        mem_dir.display(),
+        display_path(&mem_dir),
         dates_refreshed.len(),
         added_rows.len(),
         dead_links.len()

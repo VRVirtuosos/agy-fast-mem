@@ -42,8 +42,12 @@ pub struct SearchQuery {
     pub enclosing: Option<bool>,
     #[serde(default, alias = "context")]
     pub context_lines: Option<usize>,
-    #[serde(default, alias = "excludeGlob")]
-    pub exclude: Option<String>,
+    #[serde(
+        default,
+        alias = "excludeGlob",
+        deserialize_with = "crate::paths::deserialize_opt_string_or_vec"
+    )]
+    pub exclude: Option<Vec<String>>,
     #[serde(default)]
     pub max_matches: Option<usize>,
     #[serde(default)]
@@ -404,11 +408,32 @@ fn clip_line_centered(line: &str, locator: Option<&Regex>, max_chars: usize) -> 
     )
 }
 
-fn is_excluded(excl_re: Option<&Regex>, disp_low: &str) -> bool {
-    let Some(re) = excl_re else {
-        return false;
+fn compile_exclude_regexes(excl: Option<&[String]>) -> Vec<Regex> {
+    let mut out = Vec::new();
+    let Some(items) = excl else {
+        return out;
     };
-    re.is_match(disp_low) || re.is_match(disp_low.rsplit('/').next().unwrap_or(disp_low))
+    for raw in items {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                if let Some(re) = compile_glob_regex(trimmed) {
+                    out.push(re);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_excluded(excl_res: &[Regex], disp_low: &str) -> bool {
+    if excl_res.is_empty() {
+        return false;
+    }
+    let fname = disp_low.rsplit('/').next().unwrap_or(disp_low);
+    excl_res
+        .iter()
+        .any(|re| re.is_match(disp_low) || re.is_match(fname))
 }
 
 fn run_grep_query(
@@ -461,11 +486,7 @@ fn run_grep_query(
     let ctx_lines = q.context_lines.unwrap_or(0).min(3);
     let want_enclosing = q.enclosing.unwrap_or(false) || q.qtype.eq_ignore_ascii_case("symbol");
     let ft_filter = q.file_type.as_deref().unwrap_or("");
-    let excl_re = q
-        .exclude
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .and_then(compile_glob_regex);
+    let excl_res = compile_exclude_regexes(q.exclude.as_deref());
 
     let explicit_file = search_root.is_file();
     let locator_re = regex::RegexBuilder::new(&eff_pat)
@@ -482,7 +503,7 @@ fn run_grep_query(
             c.len <= DEFAULT_MAX_FILE_BYTES as u64
                 && (explicit_file || !is_minified_filename(&c.disp_low))
                 && (ft_filter.is_empty() || matches_file_type(c.lang, &c.path, ft_filter))
-                && !is_excluded(excl_re.as_ref(), &c.disp_low)
+                && !is_excluded(&excl_res, &c.disp_low)
         })
         .collect();
 
@@ -654,11 +675,7 @@ fn run_glob_or_fuzzy(q: &SearchQuery, cwd: &Path, walk_cache: &mut WalkCache) ->
     } else {
         None
     };
-    let excl_re = q
-        .exclude
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .and_then(compile_glob_regex);
+    let excl_res = compile_exclude_regexes(q.exclude.as_deref());
 
     let search_root = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(sub) => {
@@ -675,7 +692,7 @@ fn run_glob_or_fuzzy(q: &SearchQuery, cwd: &Path, walk_cache: &mut WalkCache) ->
     let walk_capped = *walk_capped;
     let mut scored: Vec<(usize, String)> = Vec::new();
     for cand in candidates {
-        if is_excluded(excl_re.as_ref(), &cand.disp_low) {
+        if is_excluded(&excl_res, &cand.disp_low) {
             continue;
         }
         let low = &cand.disp_low;

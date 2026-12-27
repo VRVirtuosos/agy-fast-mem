@@ -3,8 +3,8 @@ use crate::outliners::{
     detect_lang, format_outline, is_lsl_or_slua, outline_text, FileOutline,
 };
 use crate::paths::{
-    enforce_inline_cap, estimate_tokens, normalize_slashes, read_text_safe, unix_now_secs,
-    write_spill, SafeTextRead, DEFAULT_MAX_FILE_BYTES,
+    clamp_preserving_footer, display_path, enforce_inline_cap, estimate_tokens, normalize_slashes,
+    read_text_safe, unix_now_secs, write_spill, SafeTextRead, DEFAULT_MAX_FILE_BYTES,
 };
 use crate::stats::{record_event_if, StatEvent};
 use serde::Deserialize;
@@ -309,7 +309,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
                     "... [fair-budgeted {} slices to <= {max_bytes}B; full output ({} B) saved: {}]\n",
                     blocks.len(),
                     full_out.len(),
-                    p.display()
+                    display_path(&p)
                 ),
                 None => format!(
                     "... [fair-budgeted {} slices to <= {max_bytes}B from {} B]\n",
@@ -365,15 +365,9 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
             }
         }
         fair_out.push_str(&err_block);
-        fair_out.push_str(&spill_note);
-        if fair_out.len() > max_bytes {
-            let (clamped, _) = enforce_inline_cap("read_slices", &fair_out, max_bytes, false);
-            let sp = full_out.len().saturating_sub(clamped.len());
-            (clamped, sp)
-        } else {
-            let sp = full_out.len().saturating_sub(fair_out.len());
-            (fair_out, sp)
-        }
+        let clamped = clamp_preserving_footer(&fair_out, &spill_note, max_bytes);
+        let sp = full_out.len().saturating_sub(clamped.len());
+        (clamped, sp)
     } else {
         enforce_inline_cap("read_slices", &full_out, max_bytes, cfg.enable_spill)
     };

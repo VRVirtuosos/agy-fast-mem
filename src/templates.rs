@@ -18,7 +18,7 @@ pub const LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 pub const PLUGIN_JSON: &str = r#"{
   "name": "agy-fast-mem",
   "displayName": "agy-fast-mem",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Unified single-binary Rust MCP, hooks, and CLI engine for Google Antigravity: in-process ripgrep batch search, first-class LSL/SLua + 24-language outlining, atomic CRLF-safe edits, failure-first concurrent checks, compact ~15ms SessionStart recall, RegexSet secret guard, and unified token-savings telemetry.",
   "logo": "assets/logo.svg",
   "license": "MIT",

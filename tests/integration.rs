@@ -1560,3 +1560,159 @@ fn v1_3_icm_intelligence_and_token_optimizations() {
     }
     assert!(pk_out.contains("minor symbol") || pk_out.contains("full outline"), "adaptive packing marker missing: {pk_out}");
 }
+
+#[test]
+fn v1_3_1_dogfood_fixes_regression() {
+    let sb = Sandbox::new("v1_3_1_dogfood");
+    let ws = &sb.project_dir;
+
+    // 1. Clean paths without Windows `\\?\` verbatim prefix in init, SessionStart, handoff, lesson, reindex
+    let (ic, i_out, i_err) = run_bin(&sb, &["init", "--workspace", &ws.to_string_lossy()], None);
+    assert_eq!(ic, 0, "init --workspace failed: {i_err}");
+    assert!(!i_out.contains(r"\\?\"), "init leaked Windows verbatim prefix: {i_out}");
+
+    // 2. Multi-file atomic apply_edits memory Walk-Test: interlinked files created together must NOT warn,
+    //    while a truly missing sibling link STILL warns!
+    let edit_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "edits": [
+            {
+                "path": ".agents/memory/topic-a.md",
+                "create": "# Topic A\n\nSee [Topic B](topic-b.md) for details.\n"
+            },
+            {
+                "path": ".agents/memory/topic-b.md",
+                "create": "# Topic B\n\nValid back-ref [Topic A](topic-a.md). Missing ref [Ghost](ghost-missing.md).\n"
+            }
+        ]
+    })
+    .to_string();
+    let (ec, e_out, e_err) = run_bin(&sb, &["--cli", "edit", &edit_args], None);
+    assert_eq!(ec, 0, "multi-file memory edit failed: {e_err}\n{e_out}");
+    assert!(!e_out.contains("broken sibling link `topic-b.md`"), "false broken-link warning for sibling in same batch: {e_out}");
+    assert!(!e_out.contains("broken sibling link `topic-a.md`"), "false broken-link warning for topic-a.md: {e_out}");
+    assert!(e_out.contains("broken sibling link `ghost-missing.md`"), "missing real broken-link warning: {e_out}");
+
+    // 3. Workspace-relative memory path (`.agents/memory/topic-a.md`) works in memory_ops outline/read_section,
+    //    while escaping path outside memory store is still rejected.
+    fs::write(ws.join("outside.md"), "# Outside\nSecret\n").unwrap();
+    let mem_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "ops": [
+            {"action": "outline", "file": ".agents/memory/topic-a.md"},
+            {"action": "read_section", "file": ".agents/memory/topic-a.md", "section": "Topic A"},
+            {"action": "handoff", "status": "IN_PROGRESS", "goal": "Verify v1.3.1 polish", "next": "Single string next step"},
+            {"action": "reindex", "dryRun": false}
+        ]
+    })
+    .to_string();
+    let (mc, m_out, m_err) = run_bin(&sb, &["--cli", "memory", &mem_args], None);
+    assert_eq!(mc, 0, "memory_ops workspace-relative/handoff failed: {m_err}\n{m_out}");
+    assert!(m_out.contains("[project] topic-a.md"), "workspace-relative outline failed: {m_out}");
+    assert!(m_out.contains("See [Topic B](topic-b.md)"), "workspace-relative read_section failed: {m_out}");
+    assert!(m_out.contains("Status: IN_PROGRESS"), "handoff IN_PROGRESS failed: {m_out}");
+    assert!(!m_out.contains(r"\\?\"), "memory_ops leaked Windows verbatim prefix: {m_out}");
+
+    // Security check: workspace-relative file OUTSIDE `.agents/memory` must still be rejected
+    let bad_mem = json!({
+        "cwd": ws.to_string_lossy(),
+        "ops": [{"action": "outline", "file": "outside.md"}]
+    })
+    .to_string();
+    let (bmc, bm_out, _) = run_bin(&sb, &["--cli", "memory", &bad_mem], None);
+    assert_ne!(bmc, 0, "outside.md should be rejected by resolve_memory_file: {bm_out}");
+
+    // SessionStart must also emit clean paths without `\\?\`
+    let hook_in = json!({ "cwd": ws.to_string_lossy() }).to_string();
+    let (hc, h_out, _) = run_bin(&sb, &["hook", "session-start"], Some(&hook_in));
+    assert_eq!(hc, 0);
+    assert!(!h_out.contains(r"\\?\"), "SessionStart leaked Windows verbatim prefix: {h_out}");
+
+    // 4. Unified lesson dedup & check parity (near-duplicate symptom with slightly different cause word is deduped,
+    //    while distinct port/env discriminator is still preserved!)
+    let l1_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "ops": [
+            {"action": "lesson", "symptom": "Port 3000 binding fails on beta server", "cause": "Socket bound by zombie process", "fix": "Kill stale process"},
+            {"action": "lesson", "symptom": "Port 3000 binding fails on beta", "cause": "Socket bound by stale process", "fix": "Kill stale process"},
+            {"action": "lesson", "symptom": "Port 8080 binding fails on prod server", "cause": "Firewall conflict on prod port 8080", "fix": "Open prod port 8080"}
+        ]
+    })
+    .to_string();
+    let (lc, l_out, l_err) = run_bin(&sb, &["--cli", "memory", &l1_args], None);
+    assert_eq!(lc, 0, "lesson batch failed: {l_err}\n{l_out}");
+    assert!(l_out.contains("Already recorded (similar lesson exists"), "near-duplicate symptom should be deduped: {l_out}");
+    assert!(l_out.contains("Port 8080 binding fails on prod server"), "distinct port/env lesson should be recorded: {l_out}");
+    assert!(!l_out.contains(r"\\?\"), "lesson leaked Windows verbatim prefix: {l_out}");
+
+    // 5. batch_search accepts array `exclude` (and string/comma-separated exclude)
+    fs::create_dir_all(ws.join("skip_a")).unwrap();
+    fs::create_dir_all(ws.join("skip_b")).unwrap();
+    fs::create_dir_all(ws.join("keep_c")).unwrap();
+    fs::write(ws.join("skip_a/a.js"), "const UNIQUE_TOKEN_EXCL = 1;\n").unwrap();
+    fs::write(ws.join("skip_b/b.js"), "const UNIQUE_TOKEN_EXCL = 2;\n").unwrap();
+    fs::write(ws.join("keep_c/c.js"), "const UNIQUE_TOKEN_EXCL = 3;\n").unwrap();
+    let s_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "queries": [
+            {"type": "text", "pattern": "UNIQUE_TOKEN_EXCL", "exclude": ["skip_a/**", "skip_b/**"]}
+        ]
+    })
+    .to_string();
+    let (sc, s_out, s_err) = run_bin(&sb, &["--cli", "search", &s_args], None);
+    assert_eq!(sc, 0, "batch_search array exclude failed: {s_err}\n{s_out}");
+    assert!(s_out.contains("keep_c/c.js"), "expected keep_c/c.js match: {s_out}");
+    assert!(!s_out.contains("skip_a/a.js") && !s_out.contains("skip_b/b.js"), "array exclude failed to skip dirs: {s_out}");
+
+    // 6. Adaptive quick_outline preserves spill-file path even when compacted output slightly exceeds maxBytes,
+    //    and puts `[Stats:` on its own line!
+    fs::create_dir_all(ws.join("tight")).unwrap();
+    let mut tight_paths = Vec::new();
+    for i in 1..=5 {
+        let mut code = String::new();
+        for f_idx in 1..=18 {
+            code.push_str(&format!("pub fn handler_{i}_{f_idx}(arg: usize) -> usize {{ arg + {f_idx} }}\n"));
+        }
+        let rel = format!("tight/file_{i}.rs");
+        fs::write(ws.join(&rel), code).unwrap();
+        tight_paths.push(rel);
+    }
+    tight_paths.push("tight/missing_1.rs".into());
+    tight_paths.push("tight/missing_2.rs".into());
+    let o_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "paths": tight_paths,
+        "mode": "outline",
+        "maxBytes": 1500
+    })
+    .to_string();
+    let (oc, o_out, o_err) = run_bin(&sb, &["--cli", "outline", &o_args], None);
+    assert_eq!(oc, 0, "tight outline failed: {o_err}\n{o_out}");
+    assert!(o_out.contains("adaptively packed 5 outlines") && o_out.contains("saved:"), "spill-file footer was stripped under tight maxBytes: {o_out}");
+    assert!(o_out.contains("\n[Stats:"), "[Stats: footer was glued onto previous line: {o_out}");
+    assert!(!o_out.contains("more in spill symbol(s)"), "old awkward wording still present: {o_out}");
+
+    // 7. Windows quoted inline command in run_checks executes cleanly via cmd /S /C raw_arg
+    let quoted_cmd = if cfg!(windows) {
+        r#"powershell -NoProfile -Command "if (1 -eq 1) { Write-Output 'QUOTED_CHECK_OK_42' }""#
+    } else {
+        r#"sh -c "printf '%s\n' 'QUOTED_CHECK_OK_42'""#
+    };
+    let ck_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "checks": [{"name": "quoted-inline", "command": quoted_cmd}],
+        "compact": true
+    })
+    .to_string();
+    let (ckc, ck_out, ck_err) = run_bin(&sb, &["--cli", "check", &ck_args], None);
+    assert_eq!(ckc, 0, "quoted run_checks failed: {ck_err}\n{ck_out}");
+    assert!(ck_out.contains("QUOTED_CHECK_OK_42"), "quoted command output missing: {ck_out}");
+
+    // 8. CLI `--workspace` flag accepted on `check` and invalid `doctor --workspace` fails with clear message
+    let (cc, _, ce) = run_bin(&sb, &["check", "--workspace", &ws.to_string_lossy()], None);
+    // Note: topic-b.md has ghost-missing.md so check exits 1 (not crash/os error 267)
+    assert_eq!(cc, 1, "check --workspace should report ghost-missing.md cleanly: {ce}");
+    let (dc_bad, _, d_bad_err) = run_bin(&sb, &["doctor", "--workspace", "nonexistent_dir_xyz_999"], None);
+    assert_ne!(dc_bad, 0);
+    assert!(d_bad_err.contains("Workspace directory not found"), "expected clear error for nonexistent doctor dir: {d_bad_err}");
+}

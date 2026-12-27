@@ -1,11 +1,11 @@
 use crate::checks::{run_single_check, CheckCmd};
 use crate::config::Config;
-use crate::memory::check_memory_file_sanity;
+use crate::memory::check_memory_file_sanity_with_planned;
 use crate::outliners::{check_brace_balance, detect_lang};
 use crate::paths::{
     atomic_write_bytes, atomic_write_str, canonicalize_nearest, enforce_inline_cap,
-    global_memory_dir, is_binary_bytes, normalize_slashes, path_is_inside, undo_dir,
-    unix_now_secs,
+    global_memory_dir, is_binary_bytes, normalize_path_key, normalize_slashes, path_is_inside,
+    undo_dir, unix_now_secs,
 };
 use crate::secrets::{detect_secrets, is_memory_path};
 use crate::sha256::{sha256_file, sha256_hex};
@@ -342,7 +342,7 @@ fn compact_diff(old_text: &str, new_text: &str) -> String {
     out
 }
 
-fn post_edit_sanity_warnings(path: &Path, content: &str, is_mem: bool) -> Vec<String> {
+fn post_edit_sanity_warnings(path: &Path, content: &str) -> Vec<String> {
     let mut warns = Vec::new();
     let lang = detect_lang(path);
     if lang == "json" {
@@ -351,9 +351,6 @@ fn post_edit_sanity_warnings(path: &Path, content: &str, is_mem: bool) -> Vec<St
         }
     } else if let Some(bal) = check_brace_balance(lang, content) {
         warns.push(format!("{lang} structural warning: {bal}"));
-    }
-    if is_mem && lang == "md" {
-        warns.extend(check_memory_file_sanity(path, content));
     }
     warns
 }
@@ -367,6 +364,7 @@ struct PlannedWrite {
     diff_preview: String,
     is_crlf: bool,
     has_bom: bool,
+    is_mem: bool,
     summary_line: String,
     sanity_warnings: Vec<String>,
 }
@@ -687,7 +685,7 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
                     continue;
                 }
             }
-            let sanity = post_edit_sanity_warnings(&resolved, &new_lf, is_mem);
+            let sanity = post_edit_sanity_warnings(&resolved, &new_lf);
             let lines_cnt = new_lf.lines().count();
             let diff_preview = compact_diff(&old_lf, &new_lf);
             planned.push(PlannedWrite {
@@ -699,6 +697,7 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
                 diff_preview,
                 is_crlf: false,
                 has_bom: false,
+                is_mem,
                 summary_line: format!("CREATE {disp} ({lines_cnt} lines)"),
                 sanity_warnings: sanity,
             });
@@ -789,7 +788,7 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
             }
         }
 
-        let sanity = post_edit_sanity_warnings(&resolved, &cur, is_mem);
+        let sanity = post_edit_sanity_warnings(&resolved, &cur);
         let drift_tag = if drift_count > 0 {
             format!(" [auto-recovered {drift_count} drifted hunk(s)]")
         } else {
@@ -820,6 +819,7 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
             diff_preview,
             is_crlf,
             has_bom,
+            is_mem,
             summary_line: format!(
                 "EDIT {disp} ({}, {eol_tag}{drift_tag})",
                 ranges_changed.join(", ")
@@ -835,6 +835,22 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
             msg.push_str(&format!("  ! {e}\n"));
         }
         return ApplyEditsResult { ok: false, text: msg };
+    }
+
+    // Run memory Walk-Test sanity against the complete planned batch so sibling files
+    // created together in one atomic batch never trigger false broken-link warnings.
+    let planned_keys: HashSet<String> = planned
+        .iter()
+        .map(|pw| normalize_path_key(&pw.resolved))
+        .collect();
+    for pw in &mut planned {
+        if pw.is_mem && detect_lang(&pw.resolved) == "md" {
+            pw.sanity_warnings.extend(check_memory_file_sanity_with_planned(
+                &pw.resolved,
+                &pw.new_lf,
+                &planned_keys,
+            ));
+        }
     }
 
     // Phase 2: Commit (or dry-run) + record tamper-safe, secret-safe undo snapshot

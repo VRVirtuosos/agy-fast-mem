@@ -5,8 +5,8 @@ pub mod slua;
 
 use crate::config::{load_workspace_ignore_globs, Config};
 use crate::paths::{
-    enforce_inline_cap, estimate_tokens, normalize_slashes, read_text_safe, write_spill,
-    SafeTextRead, DEFAULT_MAX_FILE_BYTES,
+    clamp_preserving_footer, display_path, enforce_inline_cap, estimate_tokens, normalize_slashes,
+    read_text_safe, write_spill, SafeTextRead, DEFAULT_MAX_FILE_BYTES,
 };
 use crate::stats::{record_event_if, CodeSampleMetric, StatEvent};
 use ignore::overrides::OverrideBuilder;
@@ -205,7 +205,13 @@ fn is_minor_symbol_kind(kind: &str) -> bool {
     )
 }
 
-fn format_outline_compact(fo: &FileOutline, mode: &str, drop_minor: bool, max_syms: Option<usize>) -> String {
+fn format_outline_compact(
+    fo: &FileOutline,
+    mode: &str,
+    drop_minor: bool,
+    max_syms: Option<usize>,
+    has_spill: bool,
+) -> String {
     let mut out = String::new();
     let note = fo
         .header_note
@@ -254,9 +260,17 @@ fn format_outline_compact(fo: &FileOutline, mode: &str, drop_minor: bool, max_sy
             parts.push(format!("+{minor_omitted} minor"));
         }
         if cap_omitted > 0 {
-            parts.push(format!("+{cap_omitted} more in spill"));
+            parts.push(format!("+{cap_omitted} more"));
         }
-        out.push_str(&format!("  ... ({} symbol(s) compacted)\n", parts.join(", ")));
+        let suffix = if has_spill {
+            "; full outline in spill"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "  ... ({} symbol(s) compacted{suffix})\n",
+            parts.join(", ")
+        ));
     }
     out
 }
@@ -308,56 +322,59 @@ pub fn run_outline_batch(
     // Adaptive multi-file packing when >=3 files exceed max_bytes: preserve 100% untouched full_out
     // in spill, then compact minor/tail symbols so EVERY file gets its primary landmarks inline!
     let (inline_text, spilled_bytes) = if files_ok >= 3 && full_out.len() > max_bytes {
-        let spill_note = if enable_spill {
+        let (spill_note, has_spill) = if enable_spill {
             match write_spill("quick_outline", &full_out) {
-                Some(p) => format!(
-                    "... [adaptively packed {files_ok} outlines to <= {max_bytes}B; full output ({} B) saved: {}]\n",
-                    full_out.len(),
-                    p.display()
+                Some(p) => (
+                    format!(
+                        "... [adaptively packed {files_ok} outlines to <= {max_bytes}B; full output ({} B) saved: {}]\n",
+                        full_out.len(),
+                        display_path(&p)
+                    ),
+                    true,
                 ),
-                None => format!(
-                    "... [adaptively packed {files_ok} outlines to <= {max_bytes}B from {} B]\n",
-                    full_out.len()
+                None => (
+                    format!(
+                        "... [adaptively packed {files_ok} outlines to <= {max_bytes}B from {} B]\n",
+                        full_out.len()
+                    ),
+                    false,
                 ),
             }
         } else {
-            format!(
-                "... [adaptively packed {files_ok} outlines to <= {max_bytes}B from {} B]\n",
-                full_out.len()
+            (
+                format!(
+                    "... [adaptively packed {files_ok} outlines to <= {max_bytes}B from {} B]\n",
+                    full_out.len()
+                ),
+                false,
             )
         };
 
-        let build_packed = |drop_minor: bool, max_syms: Option<usize>| -> String {
+        let build_packed_body = |drop_minor: bool, max_syms: Option<usize>| -> String {
             let mut s = String::new();
             for (disp, res) in &results {
                 match res {
                     Ok(fo) => {
-                        s.push_str(&format_outline_compact(fo, mode, drop_minor, max_syms));
+                        s.push_str(&format_outline_compact(fo, mode, drop_minor, max_syms, has_spill));
                         s.push('\n');
                     }
                     Err(e) => s.push_str(&format!("=== {disp} [ERROR] ===\n  {e}\n\n")),
                 }
             }
-            s.push_str(&spill_note);
             s
         };
 
         // Pass 1: drop minor symbol kinds (const/var/global/type/field)
-        let mut packed = build_packed(true, None);
+        let mut packed_body = build_packed_body(true, None);
         // Pass 2: if still over budget, fairly cap symbols per file so every file appears inline
-        if packed.len() > max_bytes {
+        if packed_body.len() + spill_note.len() > max_bytes {
             let budget_lines = max_bytes.saturating_sub(spill_note.len() + files_ok * 90) / 56;
             let per_file_cap = (budget_lines / files_ok.max(1)).max(4);
-            packed = build_packed(true, Some(per_file_cap));
+            packed_body = build_packed_body(true, Some(per_file_cap));
         }
-        if packed.len() > max_bytes {
-            let (clamped, _) = enforce_inline_cap("quick_outline", &packed, max_bytes, false);
-            let sp = full_out.len().saturating_sub(clamped.len());
-            (clamped, sp)
-        } else {
-            let sp = full_out.len().saturating_sub(packed.len());
-            (packed, sp)
-        }
+        let clamped = clamp_preserving_footer(&packed_body, &spill_note, max_bytes);
+        let sp = full_out.len().saturating_sub(clamped.len());
+        (clamped, sp)
     } else {
         enforce_inline_cap("quick_outline", &full_out, max_bytes, enable_spill)
     };

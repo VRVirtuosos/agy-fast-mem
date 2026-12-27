@@ -86,6 +86,45 @@ pub fn strip_win_verbatim(s: &str) -> &str {
         .unwrap_or(s)
 }
 
+pub fn display_path(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    strip_win_verbatim(&raw).to_string()
+}
+
+pub fn strip_win_verbatim_path(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = p.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC\\") && rest.len() < 248 {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    p
+}
+
+pub fn deserialize_opt_string_or_vec<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    let opt = Option::<OneOrMany>::deserialize(deserializer)?;
+    Ok(opt.map(|v| match v {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(arr) => arr,
+    }))
+}
+
 pub fn normalize_path_key(p: &Path) -> String {
     let s = normalize_slashes(&p.to_string_lossy());
     let clean = strip_win_verbatim(&s);
@@ -270,18 +309,18 @@ pub fn enforce_inline_cap(
     let spill_note = if enable_spill {
         match write_spill(tool_name, full_text) {
             Some(p) => format!(
-                "\n... [truncated to <= {max_bytes}B; full output ({} B) saved: {} — inspect specific lines via read_file]",
+                "\n... [truncated to <= {max_bytes}B; full output ({} B) saved: {} — inspect specific lines via read_file]\n",
                 full_text.len(),
-                p.display()
+                display_path(&p)
             ),
             None => format!(
-                "\n... [truncated to <= {max_bytes}B from {} B]",
+                "\n... [truncated to <= {max_bytes}B from {} B]\n",
                 full_text.len()
             ),
         }
     } else {
         format!(
-            "\n... [truncated to <= {max_bytes}B from {} B]",
+            "\n... [truncated to <= {max_bytes}B from {} B]\n",
             full_text.len()
         )
     };
@@ -301,9 +340,35 @@ pub fn enforce_inline_cap(
     (out, saved)
 }
 
+/// Clamps `body` cleanly on UTF-8/newline boundaries so `body + footer` stays <= `max_bytes`
+/// without ever stripping `footer` (preserving spill-file paths on packed/budgeted outputs).
+pub fn clamp_preserving_footer(body: &str, footer: &str, max_bytes: usize) -> String {
+    if body.len() + footer.len() <= max_bytes {
+        return format!("{body}{footer}");
+    }
+    let budget = max_bytes.saturating_sub(footer.len() + 2);
+    let mut cut = budget.min(body.len());
+    while cut > 0 && !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let slice = &body[..cut];
+    let safe_slice = match slice.rfind('\n') {
+        Some(nl) if nl > budget / 2 => &slice[..=nl],
+        _ => slice,
+    };
+    let sep = if safe_slice.is_empty() || safe_slice.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    format!("{safe_slice}{sep}{footer}")
+}
+
 pub fn find_project_memory_dir(start: &Path, require_index: bool) -> Option<PathBuf> {
-    let mut cur = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
-    let home_lower = home_dir().to_string_lossy().to_lowercase();
+    let mut cur = strip_win_verbatim_path(
+        fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf()),
+    );
+    let home_key = normalize_path_key(&home_dir());
     for _ in 0..6 {
         let cand = cur.join(".agents").join("memory");
         let ok = if require_index {
@@ -318,7 +383,7 @@ pub fn find_project_memory_dir(start: &Path, require_index: bool) -> Option<Path
             return None;
         }
         let parent = cur.parent()?.to_path_buf();
-        if parent == cur || parent.to_string_lossy().to_lowercase() == home_lower {
+        if parent == cur || normalize_path_key(&parent) == home_key {
             break;
         }
         cur = parent;
@@ -397,8 +462,20 @@ pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFil
     let p_dir_opt = find_project_memory_dir(workspace, false);
     let p_canon_opt = p_dir_opt.as_deref().map(canonicalize_nearest);
 
-    let direct = PathBuf::from(trimmed);
-    if direct.is_file() {
+    let raw_direct = PathBuf::from(trimmed);
+    let direct_candidate = if raw_direct.is_file() {
+        Some(raw_direct)
+    } else if !raw_direct.is_absolute() {
+        let ws_joined = workspace.join(&raw_direct);
+        if ws_joined.is_file() {
+            Some(ws_joined)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(direct) = direct_candidate {
         let is_md = direct
             .extension()
             .and_then(|e| e.to_str())
@@ -411,15 +488,33 @@ pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFil
                 .map(|pc| path_is_inside(&direct_c, pc))
                 .unwrap_or(false);
             if in_global || in_proj {
+                let (base_scope, base_canon) = if in_global {
+                    ("global", &g_canon)
+                } else {
+                    ("project", p_canon_opt.as_ref().unwrap())
+                };
                 let rel = direct_c
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| trimmed.to_string());
-                let scope = if in_global { "global" } else { "project" };
+                    .strip_prefix(base_canon)
+                    .ok()
+                    .map(|r| normalize_slashes(&r.to_string_lossy()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        direct_c
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| trimmed.to_string())
+                    });
+                let scope = if rel.starts_with("local/") {
+                    format!("{base_scope}:local")
+                } else if rel.starts_with("archive/") {
+                    format!("{base_scope}:archive")
+                } else {
+                    base_scope.to_string()
+                };
                 return Some(MemoryFile {
-                    scope: scope.to_string(),
+                    scope,
                     rel_name: rel,
-                    full_path: direct_c,
+                    full_path: strip_win_verbatim_path(direct_c),
                 });
             }
         }
@@ -440,7 +535,7 @@ pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFil
                     return Some(MemoryFile {
                         scope: scope.to_string(),
                         rel_name: cand.replace('\\', "/"),
-                        full_path: fp_c,
+                        full_path: strip_win_verbatim_path(fp_c),
                     });
                 }
             }
@@ -452,7 +547,7 @@ pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFil
                         return Some(MemoryFile {
                             scope: format!("{scope}:{sub}"),
                             rel_name: format!("{sub}/{cand}"),
-                            full_path: fp_c,
+                            full_path: strip_win_verbatim_path(fp_c),
                         });
                     }
                 }

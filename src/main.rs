@@ -85,6 +85,7 @@ struct ParsedArgs {
     next_items: Vec<String>,
     blockers: Option<String>,
     older_than: Option<String>,
+    workspace: Option<String>,
 }
 
 fn parse_flags(args: &[String], default_limit: usize) -> ParsedArgs {
@@ -114,6 +115,7 @@ fn parse_flags(args: &[String], default_limit: usize) -> ParsedArgs {
         next_items: Vec::new(),
         blockers: None,
         older_than: None,
+        workspace: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -201,6 +203,12 @@ fn parse_flags(args: &[String], default_limit: usize) -> ParsedArgs {
                     i += 1;
                 }
             }
+            "--workspace" | "-w" | "--cwd" => {
+                if let Some(val) = args.get(i + 1) {
+                    out.workspace = Some(val.clone());
+                    i += 1;
+                }
+            }
             other => out.pos.push(other.to_string()),
         }
         i += 1;
@@ -213,6 +221,10 @@ fn resolve_ws(arg: Option<&String>) -> PathBuf {
         Some(s) if !s.trim().is_empty() => PathBuf::from(s),
         _ => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     }
+}
+
+fn resolve_ws_from(f: &ParsedArgs, pos_idx: usize) -> PathBuf {
+    resolve_ws(f.workspace.as_ref().or_else(|| f.pos.get(pos_idx)))
 }
 
 fn handle_cli_bridge(args: &[String]) {
@@ -321,7 +333,7 @@ fn main() {
         }
         "reindex" => {
             let f = parse_flags(&args[1..], 8);
-            let ws = resolve_ws(f.pos.first());
+            let ws = resolve_ws_from(&f, 0);
             let dry = !f.apply;
             match memory::cmd_reindex(&ws, dry) {
                 Ok(msg) => println!("{msg}"),
@@ -333,7 +345,7 @@ fn main() {
         }
         "scan-secrets" => {
             let f = parse_flags(&args[1..], 8);
-            let target = resolve_ws(f.pos.first());
+            let target = resolve_ws_from(&f, 0);
             match secrets::cmd_scan_secrets(&target, f.staged, f.exclude_tests, f.json) {
                 Ok((clean, msg)) => {
                     println!("{msg}");
@@ -349,14 +361,21 @@ fn main() {
         }
         "doctor" => {
             let f = parse_flags(&args[1..], 8);
-            let ws = resolve_ws(f.pos.first());
+            let ws = resolve_ws_from(&f, 0);
+            if !ws.is_dir() {
+                eprintln!(
+                    "ERROR: Workspace directory not found: {} (usage: agy-fast-mem doctor [workspace] or --workspace <dir>)",
+                    ws.display()
+                );
+                process::exit(1);
+            }
             if !install::cmd_doctor(&ws) {
                 process::exit(1);
             }
         }
         "bench" => {
             let f = parse_flags(&args[1..], 8);
-            let ws = resolve_ws(f.pos.first());
+            let ws = resolve_ws_from(&f, 0);
             install::cmd_bench(&ws);
         }
         "swarm-brief" => {
@@ -372,7 +391,7 @@ fn main() {
         }
         "init" => {
             let f = parse_flags(&args[1..], 8);
-            let ws = resolve_ws(f.pos.first());
+            let ws = resolve_ws_from(&f, 0);
             match memory::cmd_init(&ws) {
                 Ok(msg) => println!("{msg}"),
                 Err(e) => {
@@ -395,7 +414,7 @@ fn main() {
                     }
                 }
             }
-            let ws = resolve_ws(f.pos.first());
+            let ws = resolve_ws_from(&f, 0);
             let code_sample = sample_workspace_outline_savings(&ws);
             let report = stats::compute_unified_savings(
                 &ws,
@@ -418,7 +437,7 @@ fn main() {
                 eprintln!("Usage: agy-fast-mem outline <file> [workspace] [--json]");
                 process::exit(1);
             };
-            let ws = resolve_ws(f.pos.get(1));
+            let ws = resolve_ws_from(&f, 1);
             // Supports both memory files (short name) AND any code/LSL/SLua file!
             let direct_path = {
                 let p = PathBuf::from(file_arg);
@@ -501,7 +520,7 @@ fn main() {
                 eprintln!("ERROR: Missing `--section \"<heading>\"`.");
                 process::exit(1);
             };
-            let ws = resolve_ws(f.pos.get(1));
+            let ws = resolve_ws_from(&f, 1);
             let Some(mf) = resolve_memory_file(file_arg, &ws) else {
                 eprintln!("ERROR: Memory file not found: {file_arg}");
                 process::exit(1);
@@ -540,7 +559,7 @@ fn main() {
                 eprintln!("Usage: agy-fast-mem {} \"<query>\" [workspace]", args[0]);
                 process::exit(1);
             };
-            let ws = resolve_ws(f.pos.get(1));
+            let ws = resolve_ws_from(&f, 1);
             let cfg = Config::load_for_workspace(&ws);
             let eff_max = if expand_top {
                 Some(f.max_chars.unwrap_or(cfg.default_context_max_chars))
@@ -604,7 +623,7 @@ fn main() {
                 );
                 process::exit(1);
             }
-            let ws = resolve_ws(f.pos.get(3));
+            let ws = resolve_ws_from(&f, 3);
             match memory::cmd_lesson(&f.pos[0], &f.pos[1], &f.pos[2], &ws) {
                 Ok(msg) => println!("{msg}"),
                 Err(e) => {
@@ -619,7 +638,7 @@ fn main() {
                 eprintln!("Usage: agy-fast-mem handoff [workspace] --status active|idle");
                 process::exit(1);
             };
-            let ws = resolve_ws(f.pos.first());
+            let ws = resolve_ws_from(&f, 0);
             match memory::cmd_handoff(
                 &ws,
                 status,
@@ -642,9 +661,9 @@ fn main() {
                 process::exit(1);
             };
             let (target_file, ws) = if f.all {
-                (None, resolve_ws(f.pos.first()))
+                (None, resolve_ws_from(&f, 0))
             } else {
-                (f.pos.first().map(String::as_str), resolve_ws(f.pos.get(1)))
+                (f.pos.first().map(String::as_str), resolve_ws_from(&f, 1))
             };
             match memory::cmd_archive(target_file, f.all, &ws, older_days, f.dry_run) {
                 Ok(msg) => println!("{msg}"),
@@ -656,7 +675,7 @@ fn main() {
         }
         "check" | "status" => {
             let f = parse_flags(&args[1..], 8);
-            let ws = resolve_ws(f.pos.first());
+            let ws = resolve_ws_from(&f, 0);
             let report = memory::run_check(&ws);
             if f.json {
                 println!(
