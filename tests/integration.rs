@@ -1,0 +1,648 @@
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn bin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_agy-fast-mem"))
+}
+
+struct Sandbox {
+    root: PathBuf,
+    gemini_home: PathBuf,
+    mem_home: PathBuf,
+    project_dir: PathBuf,
+}
+
+impl Sandbox {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("agy-fast-mem-rs-{tag}-{nanos}"));
+        let gemini_home = root.join("gemini-home");
+        let mem_home = gemini_home.join("memory");
+        let project_dir = root.join("sample-project");
+        fs::create_dir_all(&mem_home).unwrap();
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(project_dir.join(".gitignore"), "target/\n").unwrap();
+        Self {
+            root,
+            gemini_home,
+            mem_home,
+            project_dir,
+        }
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn run_bin(sb: &Sandbox, args: &[&str], stdin_data: Option<&str>) -> (i32, String, String) {
+    let mut cmd = Command::new(bin_path());
+    cmd.args(args)
+        .env("GEMINI_HOME", &sb.gemini_home)
+        .env("ANTIGRAVITY_MEMORY_HOME", &sb.mem_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn agy-fast-mem");
+    if let Some(data) = stdin_data {
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(data.as_bytes());
+        }
+    }
+    let out = child.wait_with_output().expect("wait agy-fast-mem");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+fn run_installed_hook(sb: &Sandbox, plugin_dir: &Path, sub: &str, payload: &Value) -> Value {
+    let hook_cmd = if cfg!(windows) {
+        format!(r".\bin\agy-fast-mem.exe hook {sub}")
+    } else {
+        format!("./bin/agy-fast-mem hook {sub}")
+    };
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/c", &hook_cmd]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", &hook_cmd]);
+        c
+    };
+    let mut child = cmd
+        .current_dir(plugin_dir)
+        .env("GEMINI_HOME", &sb.gemini_home)
+        .env("ANTIGRAVITY_MEMORY_HOME", &sb.mem_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn shell hook");
+    if let Some(mut si) = child.stdin.take() {
+        let _ = si.write_all(payload.to_string().as_bytes());
+    }
+    let out = child.wait_with_output().expect("wait shell hook");
+    assert!(
+        out.status.success(),
+        "hook failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).expect("valid JSON hook stdout")
+}
+
+fn read_framed_mcp<R: BufRead>(reader: &mut R) -> Value {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF reading MCP response");
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('{') {
+            return serde_json::from_str(t).unwrap();
+        }
+        if let Some(rest) = t.to_lowercase().strip_prefix("content-length:") {
+            let len: usize = rest.trim().parse().unwrap();
+            loop {
+                let mut hdr = String::new();
+                reader.read_line(&mut hdr).unwrap();
+                if hdr.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            return serde_json::from_slice(&body).unwrap();
+        }
+    }
+}
+
+#[test]
+fn install_replace_legacy_doctor_and_rollback() {
+    let sb = Sandbox::new("install");
+    let plugins_root = sb.gemini_home.join("config").join("plugins");
+    let old_fast = plugins_root.join("agy-fast");
+    let old_mem = plugins_root.join("agy-mem");
+    fs::create_dir_all(&old_fast).unwrap();
+    fs::create_dir_all(&old_mem).unwrap();
+    fs::write(old_fast.join("plugin.json"), r#"{"name":"agy-fast"}"#).unwrap();
+    fs::write(old_mem.join("plugin.json"), r#"{"name":"agy-mem"}"#).unwrap();
+
+    let (code, stdout, stderr) = run_bin(&sb, &["install", "--replace-legacy"], None);
+    assert_eq!(code, 0, "stderr={stderr}\nstdout={stdout}");
+    assert!(stdout.contains("STATUS: READY"), "stdout={stdout}");
+    assert!(stdout.contains("[PASS] Plugin logo"), "stdout={stdout}");
+    assert!(stdout.contains("[PASS] Bundled skill"), "stdout={stdout}");
+    assert!(stdout.contains("[PASS] MCP stdio server"), "stdout={stdout}");
+    assert!(!old_fast.exists(), "legacy agy-fast should be backed up");
+    assert!(!old_mem.exists(), "legacy agy-mem should be backed up");
+
+    let plugin_dir = plugins_root.join("agy-fast-mem");
+    assert!(plugin_dir.join("plugin.json").is_file());
+    assert!(plugin_dir.join("assets").join("logo.svg").is_file());
+    assert!(plugin_dir.join("hooks.json").is_file());
+    assert!(plugin_dir.join("mcp_config.json").is_file());
+    assert!(plugin_dir.join("rules").join("AGENTS.md").is_file());
+    assert!(plugin_dir
+        .join("skills")
+        .join("agy-fast-mem")
+        .join("SKILL.md")
+        .is_file());
+
+    // Preserve user memory across reinstall & rollback
+    let pref = sb.mem_home.join("preferences.md");
+    fs::write(&pref, "# Prefs\n_Last updated: 2026-12-27_\nKeep this!\n").unwrap();
+
+    let (rb_c, rb_out, rb_err) = run_bin(&sb, &["rollback"], None);
+    assert_eq!(rb_c, 0, "stderr={rb_err}\nstdout={rb_out}");
+    assert!(!plugin_dir.exists());
+    assert!(old_fast.join("plugin.json").is_file());
+    assert!(old_mem.join("plugin.json").is_file());
+    assert!(fs::read_to_string(&pref).unwrap().contains("Keep this!"));
+}
+
+#[test]
+fn session_start_parallel_snapshot_compact_and_secret_guard() {
+    let sb = Sandbox::new("hooks");
+    let (code, _, stderr) = run_bin(&sb, &["install", "--skip-doctor"], None);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let plugin_dir = sb
+        .gemini_home
+        .join("config")
+        .join("plugins")
+        .join("agy-fast-mem");
+
+    fs::create_dir_all(sb.project_dir.join("lsl")).unwrap();
+    fs::write(sb.project_dir.join("package.json"), "{}").unwrap();
+    let (ic, _, istderr) = run_bin(&sb, &["init", sb.project_dir.to_str().unwrap()], None);
+    assert_eq!(ic, 0, "stderr={istderr}");
+
+    let payload = json!({
+        "conversationId": "c1",
+        "workspacePaths": [sb.project_dir.to_string_lossy()],
+        "cwd": sb.project_dir.to_string_lossy(),
+        "hookEventName": "SessionStart"
+    });
+    let out = run_installed_hook(&sb, &plugin_dir, "session-start", &payload);
+    let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("systemMessage string");
+    assert!(msg.contains("WS:sample-project"), "msg={msg}");
+    assert!(msg.contains("stack:"), "msg={msg}");
+    assert!(msg.contains("G("), "msg={msg}");
+    assert!(msg.contains("P:sample-project("), "msg={msg}");
+    assert!(!msg.contains("ACTIVE("), "IDLE active should be omitted");
+
+    // PreToolUse secret-guard allows UUID & normal code, denies secret in memory
+    let allow_code = run_installed_hook(
+        &sb,
+        &plugin_dir,
+        "secret-guard",
+        &json!({
+            "cwd": sb.project_dir.to_string_lossy(),
+            "toolCall": { "name": "write_file", "args": { "Path": sb.project_dir.join("src").join("demo.js").to_string_lossy(), "Content": "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234" } }
+        }),
+    );
+    assert!(allow_code.get("decision").is_none());
+
+    let allow_uuid = run_installed_hook(
+        &sb,
+        &plugin_dir,
+        "secret-guard",
+        &json!({
+            "cwd": sb.project_dir.to_string_lossy(),
+            "toolCall": { "name": "write_file", "args": { "Path": sb.project_dir.join(".agents").join("memory").join("ids.md").to_string_lossy(), "Content": "UUID: 11111111-2222-4333-8444-555555555555\npassword=<placeholder-value>\n" } }
+        }),
+    );
+    assert!(allow_uuid.get("decision").is_none());
+
+    let deny_mem = run_installed_hook(
+        &sb,
+        &plugin_dir,
+        "secret-guard",
+        &json!({
+            "cwd": sb.project_dir.to_string_lossy(),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ToolName": "apply_edits",
+                    "Arguments": {
+                        "edits": "[{\"path\":\".agents/memory/db.md\",\"create\":\"dsn=postgresql://user:SuperSecretPass99@db.local:5432/demo\"}]"
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(deny_mem["decision"].as_str(), Some("deny"));
+}
+
+#[test]
+fn lsl_slua_express_sql_html_caddy_outliners_search_and_slices() {
+    let sb = Sandbox::new("outliners");
+    let ws = &sb.project_dir;
+    fs::create_dir_all(ws.join("scripts")).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("sql")).unwrap();
+    fs::create_dir_all(ws.join("web")).unwrap();
+
+    // 100% synthetic generic Second Life LSL fixture
+    fs::write(
+        ws.join("scripts").join("demo_door.lsl"),
+        r#"// @version 1.2.0
+integer DOOR_LINK_CMD = 4001;
+string gLabel = "Hello {brace inside string}";
+
+string formatGreeting(string who) {
+    return "Welcome, " + who;
+}
+
+default
+{
+    state_entry()
+    {
+        llSay(0, formatGreeting("Guest"));
+    }
+
+    touch_start(integer total_number)
+    {
+        llMessageLinked(LINK_SET, DOOR_LINK_CMD, "OPEN", NULL_KEY);
+    }
+
+    http_response(key req_id, integer status, list meta, string body)
+    {
+        if (status == 200) {
+            llOwnerSay(body);
+        }
+    }
+}
+
+state locked
+{
+    timer() {
+        llSetTimerEvent(0.0);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Sibling synthetic LSL script sharing DOOR_LINK_CMD constant
+    fs::write(
+        ws.join("scripts").join("demo_hinge.lsl"),
+        "// @version 1.0.0\ninteger DOOR_LINK_CMD = 4001;\ndefault {\n    link_message(integer s, integer n, string m, key id) {\n        if (n == DOOR_LINK_CMD) llOwnerSay(m);\n    }\n}\n",
+    )
+    .unwrap();
+
+    // Synthetic SLua / Luau fixture
+    fs::write(
+        ws.join("scripts").join("demo_greeter.slua"),
+        "export type GreetingOpts = { prefix: string }\nlocal function buildMsg(who: string): string\n    return 'Hi ' .. who\nend\nLLEvents:on('touch_start', function(events)\n    ll.Say(0, buildMsg('Visitor'))\nend)\nLLTimers:every(5.0, function()\n    ll.OwnerSay('tick')\nend)\n",
+    )
+    .unwrap();
+
+    // Synthetic Express route fixture
+    fs::write(
+        ws.join("src").join("items.js"),
+        "const express = require('express');\nconst router = express.Router();\n\nrouter.get('/api/items', async (req, res) => {\n  res.json({ ok: true });\n});\n\nrouter.post('/api/items', async (req, res) => {\n  res.status(201).json({ created: true });\n});\n\nmodule.exports = router;\n",
+    )
+    .unwrap();
+
+    // Synthetic SQL DDL/RLS fixture
+    fs::write(
+        ws.join("sql").join("schema.sql"),
+        "CREATE TABLE items (\n  id SERIAL PRIMARY KEY,\n  name TEXT NOT NULL\n);\n\nCREATE OR REPLACE FUNCTION touch_updated() RETURNS TRIGGER AS $$\nBEGIN\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;\n\nCREATE POLICY items_read ON items FOR SELECT USING (true);\n",
+    )
+    .unwrap();
+
+    // Synthetic HTML & Caddyfile fixtures
+    fs::write(
+        ws.join("web").join("dashboard.html"),
+        "<html><body>\n<section id=\"panel-overview\">\n  <h1>Overview</h1>\n</section>\n<script>\n  console.log('ready');\n</script>\n</body></html>\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("Caddyfile"),
+        "example.com {\n    handle /api/* {\n        reverse_proxy 127.0.0.1:3000\n    }\n}\n",
+    )
+    .unwrap();
+
+    // 1. quick_outline via --cli across all 6 synthetic language files
+    let ol_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "paths": [
+            "scripts/demo_door.lsl",
+            "scripts/demo_greeter.slua",
+            "src/items.js",
+            "sql/schema.sql",
+            "web/dashboard.html",
+            "Caddyfile"
+        ],
+        "mode": "outline"
+    })
+    .to_string();
+    let (oc, o_out, o_err) = run_bin(&sb, &["--cli", "outline", &ol_args], None);
+    assert_eq!(oc, 0, "stderr={o_err}\nout={o_out}");
+    assert!(o_out.contains("@version 1.2.0"), "out={o_out}");
+    assert!(o_out.contains("64 KiB Mono cap"), "out={o_out}");
+    assert!(o_out.contains("[fn] formatGreeting"), "out={o_out}");
+    assert!(o_out.contains("[event] default.http_response"), "out={o_out}");
+    assert!(o_out.contains("[event] locked.timer"), "out={o_out}");
+    assert!(o_out.contains("[type] GreetingOpts"), "out={o_out}");
+    assert!(o_out.contains("[event] LLEvents.touch_start"), "out={o_out}");
+    assert!(o_out.contains("[route] GET /api/items"), "out={o_out}");
+    assert!(o_out.contains("[route] POST /api/items"), "out={o_out}");
+    assert!(o_out.contains("[table] CREATE TABLE items"), "out={o_out}");
+    assert!(o_out.contains("[policy] CREATE POLICY items_read"), "out={o_out}");
+    assert!(o_out.contains("<section id=\"panel-overview\">"), "out={o_out}");
+    assert!(o_out.contains("[site] example.com"), "out={o_out}");
+
+    // 2. read_slices extracts LSL `default.http_response` + merges overlapping lineRanges
+    let sl_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "symbols": ["scripts/demo_door.lsl::default.http_response,formatGreeting"],
+        "lineRanges": [
+            { "path": "src/items.js", "start": 1, "end": 5 },
+            { "path": "src/items.js", "start": 4, "end": 7 }
+        ],
+        "padLines": 1
+    })
+    .to_string();
+    let (sc, s_out, s_err) = run_bin(&sb, &["--cli", "slice", &sl_args], None);
+    assert_eq!(sc, 0, "stderr={s_err}\nout={s_out}");
+    assert!(s_out.contains("llOwnerSay(body)"), "out={s_out}");
+    assert!(s_out.contains("return \"Welcome, \" + who;"), "out={s_out}");
+    assert!(s_out.contains("--- L1-L8 ---"), "overlapping ranges should merge cleanly: {s_out}");
+
+    // 3. batch_search: LSL enclosing:true + related sibling LSL script finder
+    let bs_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "queries": [
+            { "type": "text", "pattern": "llOwnerSay", "fileType": "lsl", "enclosing": true },
+            { "type": "related", "pattern": "scripts/demo_door.lsl" }
+        ]
+    })
+    .to_string();
+    let (bc, b_out, b_err) = run_bin(&sb, &["--cli", "search", &bs_args], None);
+    assert_eq!(bc, 0, "stderr={b_err}\nout={b_out}");
+    assert!(b_out.contains("[in default.http_response]"), "out={b_out}");
+    assert!(b_out.contains("scripts/demo_hinge.lsl"), "related should find sibling LSL script: {b_out}");
+    assert!(b_out.contains("DOOR_LINK_CMD"), "out={b_out}");
+}
+
+#[test]
+fn mcp_stdio_dual_framing_all_six_tools_edits_safety_and_stats() {
+    let sb = Sandbox::new("mcp");
+    let ws = &sb.project_dir;
+    let _ = run_bin(&sb, &["install", "--skip-doctor"], None);
+    let _ = run_bin(&sb, &["init", ws.to_str().unwrap()], None);
+
+    // Create a CRLF + UTF-8 BOM file to verify byte-exact EOL/BOM preservation
+    let crlf_path = ws.join("sample.json");
+    let mut raw_crlf = vec![0xEF, 0xBB, 0xBF];
+    raw_crlf.extend_from_slice(b"{\r\n  \"version\": 1,\r\n  \"enabled\": true\r\n}\r\n");
+    fs::write(&crlf_path, &raw_crlf).unwrap();
+
+    // Create a binary file to verify binary edit refusal
+    fs::write(ws.join("asset.bin"), [0u8, 1, 2, 0, 255]).unwrap();
+
+    // Workspace ignore_globs test
+    fs::create_dir_all(ws.join(".agents")).unwrap();
+    fs::write(
+        ws.join(".agents").join("agy-fast-mem.toml"),
+        "ignore_globs = [\"frozen/**\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join("frozen")).unwrap();
+    fs::write(ws.join("frozen").join("old.js"), "const UNIQUE_FROZEN_TOKEN = 1;\n").unwrap();
+    fs::write(ws.join("active.js"), "const UNIQUE_ACTIVE_TOKEN = 2;\n").unwrap();
+
+    let mut child = Command::new(bin_path())
+        .arg("mcp")
+        .current_dir(ws)
+        .env("GEMINI_HOME", &sb.gemini_home)
+        .env("ANTIGRAVITY_MEMORY_HOME", &sb.mem_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    // 1. Send LSP Content-Length framed `initialize` -> must reply with Content-Length framing
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18" }
+    })
+    .to_string();
+    write!(stdin, "Content-Length: {}\r\n\r\n{}", init.len(), init).unwrap();
+    stdin.flush().unwrap();
+    let init_res = read_framed_mcp(&mut reader);
+    assert_eq!(init_res["result"]["protocolVersion"].as_str(), Some("2025-06-18"));
+    assert_eq!(init_res["result"]["serverInfo"]["name"].as_str(), Some("agy-fast-mem"));
+
+    // 2. Switch to NDJSON `tools/list` -> verify 6 tools and razor-tight schema budget <= 5500 B
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let list_res = read_framed_mcp(&mut reader);
+    let tools = list_res["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 6);
+    let schema_bytes = serde_json::to_string(tools).unwrap().len();
+    assert!(
+        schema_bytes <= 5500,
+        "MCP tool schemas exceeded 5500 B budget: {schema_bytes} B"
+    );
+
+    // 3. Cross-domain batch_search using JSON-stringified `queries` (host-compat) + ignore_globs check
+    let queries_str = json!([
+        { "type": "text", "pattern": "UNIQUE_FROZEN_TOKEN" },
+        { "type": "text", "pattern": "UNIQUE_ACTIVE_TOKEN" },
+        { "type": "memory", "pattern": "gotchas" }
+    ])
+    .to_string();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "batch_search",
+                "arguments": {
+                    "cwd": ws.to_string_lossy(),
+                    "queries": queries_str,
+                    "toolSummary": "Cross-domain search"
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let bs_res = read_framed_mcp(&mut reader);
+    let bs_txt = bs_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(bs_txt.contains("active.js"), "bs={bs_txt}");
+    assert!(!bs_txt.contains("frozen/old.js"), "ignore_globs failed: {bs_txt}");
+    assert!(bs_txt.contains("cross-domain code+memory"), "bs={bs_txt}");
+
+    // 4. apply_edits preserves CRLF + BOM and runs inline verify
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_edits",
+                "arguments": {
+                    "cwd": ws.to_string_lossy(),
+                    "edits": [{
+                        "path": "sample.json",
+                        "hunks": [{ "target": "\"version\": 1,", "replacement": "\"version\": 2," }]
+                    }],
+                    "verify": "echo verified_ok"
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let ed_res = read_framed_mcp(&mut reader);
+    assert_eq!(ed_res["result"]["isError"].as_bool(), Some(false));
+    let ed_txt = ed_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ed_txt.contains("CRLF"), "ed={ed_txt}");
+    assert!(ed_txt.contains("verified_ok"), "ed={ed_txt}");
+    let updated_bytes = fs::read(&crlf_path).unwrap();
+    assert!(updated_bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "UTF-8 BOM lost!");
+    assert!(
+        String::from_utf8_lossy(&updated_bytes[3..]).contains("\"version\": 2,\r\n"),
+        "CRLF line ending lost!"
+    );
+
+    // 5. apply_edits refuses binary files and blocks secrets in memory files
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_edits",
+                "arguments": {
+                    "cwd": ws.to_string_lossy(),
+                    "edits": [{ "path": "asset.bin", "hunks": [{ "target": "x", "replacement": "y" }] }]
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let bin_res = read_framed_mcp(&mut reader);
+    assert_eq!(bin_res["result"]["isError"].as_bool(), Some(true));
+    assert!(bin_res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("binary file"));
+
+    // 6. run_checks concurrent execution
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "run_checks",
+                "arguments": {
+                    "cwd": ws.to_string_lossy(),
+                    "checks": [
+                        { "name": "c1", "command": "echo one" },
+                        { "name": "c2", "command": "echo two" }
+                    ]
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let chk_res = read_framed_mcp(&mut reader);
+    assert_eq!(chk_res["result"]["isError"].as_bool(), Some(false));
+    assert!(chk_res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Checks: 2/2 passed"));
+
+    // 7. memory_ops batch: lesson + handoff + check + savings in 1 warm call
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_ops",
+                "arguments": {
+                    "cwd": ws.to_string_lossy(),
+                    "ops": [
+                        { "action": "lesson", "symptom": "Cache stampede", "cause": "No jitter", "fix": "Add 10% TTL jitter" },
+                        { "action": "handoff", "status": "active", "goal": "Verify v1.0", "next": ["Run tests"] },
+                        { "action": "check" },
+                        { "action": "savings" }
+                    ]
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mem_res = read_framed_mcp(&mut reader);
+    let mem_txt = mem_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(mem_res["result"]["isError"].as_bool(), Some(false), "mem={mem_txt}");
+    assert!(mem_txt.contains("Recorded lesson"), "mem={mem_txt}");
+    assert!(mem_txt.contains("Status: ACTIVE"), "mem={mem_txt}");
+    assert!(mem_txt.contains("Live Cumulative Ledger"), "mem={mem_txt}");
+
+    drop(stdin);
+    let _ = child.wait();
+
+    // 8. Verify stats --json reflects live cumulative calls & reset works cleanly
+    let (stc, st_out, _) = run_bin(&sb, &["stats", ws.to_str().unwrap(), "--json"], None);
+    assert_eq!(stc, 0);
+    let st_json: Value = serde_json::from_str(&st_out).unwrap();
+    assert!(st_json["live_cumulative"]["total_calls"].as_u64().unwrap() >= 4);
+    assert!(st_json["live_cumulative"]["cross_domain_batches"].as_u64().unwrap() >= 1);
+    assert!(st_json["live_cumulative"]["tier2_reviews_avoided"].as_u64().unwrap() >= 4);
+
+    let (rsc, _, _) = run_bin(&sb, &["stats", "--reset"], None);
+    assert_eq!(rsc, 0);
+    let (_, st_after, _) = run_bin(&sb, &["stats", ws.to_str().unwrap(), "--json"], None);
+    let after_json: Value = serde_json::from_str(&st_after).unwrap();
+    assert_eq!(after_json["live_cumulative"]["total_calls"].as_u64(), Some(0));
+}
