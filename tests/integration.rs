@@ -1716,3 +1716,138 @@ fn v1_3_1_dogfood_fixes_regression() {
     assert_ne!(dc_bad, 0);
     assert!(d_bad_err.contains("Workspace directory not found"), "expected clear error for nonexistent doctor dir: {d_bad_err}");
 }
+
+#[test]
+fn v1_3_2_redteam_security_and_hardening() {
+    let sb = Sandbox::new("v1_3_2_redteam");
+    let ws = &sb.project_dir;
+
+    let (ic, _, ie) = run_bin(&sb, &["init", "--workspace", &ws.to_string_lossy()], None);
+    assert_eq!(ic, 0, "init failed: {ie}");
+
+    // 1. cmd_archive blocks path traversal, absolute paths, INDEX.md, ACTIVE.md, local/
+    let outside_doc = ws.join("README_OUTSIDE.md");
+    fs::write(&outside_doc, "# Outside\n- [2020-01-01] Old bullet\n").unwrap();
+    let arch_bad = json!({
+        "cwd": ws.to_string_lossy(),
+        "ops": [
+            {"action": "archive", "file": "../../README_OUTSIDE.md", "olderThan": "30d", "dryRun": true},
+            {"action": "archive", "file": outside_doc.to_string_lossy(), "olderThan": "30d", "dryRun": true},
+            {"action": "archive", "file": "INDEX.md", "olderThan": "0d", "dryRun": true},
+            {"action": "archive", "file": "ACTIVE.md", "olderThan": "0d", "dryRun": true}
+        ]
+    })
+    .to_string();
+    let (ac, a_out, _) = run_bin(&sb, &["--cli", "memory", &arch_bad], None);
+    assert_ne!(ac, 0, "traversal/protected archive must fail: {a_out}");
+    assert!(a_out.contains("resolves outside project memory store"), "missing traversal error: {a_out}");
+    assert!(a_out.contains("Refused to archive protected"), "missing protected file error: {a_out}");
+
+    // 2. apply_edits replaceAll with inverted startLine > endLine returns clean error (no panic!)
+    fs::write(ws.join("inv.js"), "a foo\nb foo\nc foo\nd foo\ne foo\n").unwrap();
+    let inv_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "edits": [{
+            "path": "inv.js",
+            "hunks": [{"target": "foo", "replacement": "bar", "replaceAll": true, "startLine": 5, "endLine": 1}]
+        }]
+    })
+    .to_string();
+    let (invc, inv_out, _) = run_bin(&sb, &["--cli", "edit", &inv_args], None);
+    assert_ne!(invc, 0);
+    assert!(inv_out.contains("Invalid line range: startLine (5) > endLine (1)"), "expected clean error without panic: {inv_out}");
+
+    // 3. PreToolUse secret-guard blocks lexical `.agents/./memory/` and `.agents/sub/../memory/` bypasses
+    let fake_pat = format!("{}_{}", "ghp", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+    for bypass_path in [".agents/./memory/s1.md", ".agents/sub/../memory/s2.md"] {
+        let sg_in = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": bypass_path, "Content": format!("leak: {fake_pat}")}
+            }
+        })
+        .to_string();
+        let (sc, s_out, _) = run_bin(&sb, &["hook", "secret-guard"], Some(&sg_in));
+        assert_eq!(sc, 0);
+        assert!(s_out.contains("\"decision\":\"deny\""), "secret-guard bypassed on {bypass_path}: {s_out}");
+    }
+
+    // 4. detect_secrets catches real secret even when a placeholder/UUID appears earlier on the SAME line
+    let sg_multi = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "write_file",
+            "args": {
+                "Path": ".agents/memory/multi.md",
+                "Content": "api_key=placeholder_value_123456  api_key=REAL_LIVE_SECRET_999999999"
+            }
+        }
+    })
+    .to_string();
+    let (smc, sm_out, _) = run_bin(&sb, &["hook", "secret-guard"], Some(&sg_multi));
+    assert_eq!(smc, 0);
+    assert!(sm_out.contains("\"decision\":\"deny\""), "multi-match line bypassed secret-guard: {sm_out}");
+
+    // 5. lesson & handoff flatten newlines (no Markdown heading / fake bullet injection)
+    let inj_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "ops": [
+            {"action": "lesson", "symptom": "LineA\n## Injected", "cause": "Cause1\n- [2020-01-01] **Fake**", "fix": "Fix1\nFix2"},
+            {"action": "handoff", "status": "active", "goal": "Goal1\n## Evil", "next": ["Step1\n- FakeStep"], "blockers": "None\n## Blocker"}
+        ]
+    })
+    .to_string();
+    let (ijc, ij_out, ije) = run_bin(&sb, &["--cli", "memory", &inj_args], None);
+    assert_eq!(ijc, 0, "lesson/handoff failed: {ije}\n{ij_out}");
+    let lessons_body = fs::read_to_string(ws.join(".agents/memory/lessons-and-gotchas.md")).unwrap();
+    assert!(!lessons_body.contains("\n## Injected") && !lessons_body.contains("\n- [2020-01-01]"), "newline injection leaked into lessons: {lessons_body}");
+    let active_body = fs::read_to_string(ws.join(".agents/memory/ACTIVE.md")).unwrap();
+    assert!(!active_body.contains("\n## Evil") && !active_body.contains("\n- FakeStep"), "newline injection leaked into ACTIVE.md: {active_body}");
+
+    // 6. apply_edits `create` refuses to overwrite existing binary files & emits clean cwd display path on boundary error
+    fs::write(ws.join("img.bin"), [0x89u8, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02]).unwrap();
+    let bin_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "bestEffort": true,
+        "edits": [
+            {"path": "img.bin", "create": "nope"},
+            {"path": "../outside_escape.txt", "create": "nope"}
+        ]
+    })
+    .to_string();
+    let (bc, b_out, _) = run_bin(&sb, &["--cli", "edit", &bin_args], None);
+    assert_ne!(bc, 0);
+    assert!(b_out.contains("refused to overwrite binary file"), "create overwrote binary file: {b_out}");
+    assert!(!b_out.contains(r"\\?\"), "boundary error leaked Windows verbatim prefix: {b_out}");
+
+    // 7. Single-line LSL state/event + multiline global outlining
+    fs::write(
+        ws.join("oneline.lsl"),
+        "// @version 1.0.0\nstring gMsg = \"line1 { brace\nline2 } emoji\";\ndefault { state_entry() { llOwnerSay(gMsg); } }\n",
+    )
+    .unwrap();
+    let lsl_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "paths": ["oneline.lsl"],
+        "mode": "outline"
+    })
+    .to_string();
+    let (lc, l_out, le) = run_bin(&sb, &["--cli", "outline", &lsl_args], None);
+    assert_eq!(lc, 0, "lsl outline failed: {le}");
+    assert!(l_out.contains("[global] gMsg"), "multiline-string LSL global missed: {l_out}");
+    assert!(l_out.contains("[state] default"), "single-line LSL default state missed: {l_out}");
+    assert!(l_out.contains("[event] default.state_entry"), "single-line LSL event missed: {l_out}");
+
+    // 8. Windows multiline run_checks command explicitly rejected instead of silent line-1 truncation
+    if cfg!(windows) {
+        let ml_args = json!({
+            "cwd": ws.to_string_lossy(),
+            "checks": [{"name": "ml", "command": "echo line1\necho line2"}]
+        })
+        .to_string();
+        let (mlc, ml_out, _) = run_bin(&sb, &["--cli", "check", &ml_args], None);
+        assert_ne!(mlc, 0, "multiline Windows check should fail explicitly: {ml_out}");
+        assert!(ml_out.contains("Multiline commands are not supported"), "missing multiline warning: {ml_out}");
+    }
+}

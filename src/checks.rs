@@ -261,6 +261,20 @@ pub fn run_single_check(cmd_spec: &CheckCmd, default_cwd: &Path) -> CheckOutcome
     }
 
     #[cfg(windows)]
+    if cmd_spec.command.contains('\n') || cmd_spec.command.contains('\r') {
+        let msg = "Multiline commands are not supported by Windows cmd /C (cmd silently truncates after line 1); join steps with ';' or '&&' or run a script file.".to_string();
+        return CheckOutcome {
+            name: label,
+            passed: false,
+            exit_code: -1,
+            timed_out: false,
+            elapsed_ms: 0,
+            compact_output: msg.clone(),
+            full_output: msg,
+        };
+    }
+
+    #[cfg(windows)]
     let mut proc_cmd = {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");

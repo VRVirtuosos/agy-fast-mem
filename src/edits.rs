@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::memory::check_memory_file_sanity_with_planned;
 use crate::outliners::{check_brace_balance, detect_lang};
 use crate::paths::{
-    atomic_write_bytes, atomic_write_str, canonicalize_nearest, enforce_inline_cap,
+    atomic_write_bytes, atomic_write_str, canonicalize_nearest, display_path, enforce_inline_cap,
     global_memory_dir, is_binary_bytes, normalize_path_key, normalize_slashes, path_is_inside,
     undo_dir, unix_now_secs,
 };
@@ -149,7 +149,7 @@ fn canonicalize_within_cwd(cwd: &Path, raw_path: &str) -> Result<PathBuf, String
     if !authorized {
         return Err(format!(
             "Write boundary violation: `{trimmed}` resolves outside cwd `{}`",
-            cwd_canon.display()
+            display_path(&cwd_canon)
         ));
     }
     Ok(resolved)
@@ -187,15 +187,22 @@ fn apply_single_hunk(
         return Err("Hunk `target` cannot be empty".into());
     }
 
+    if let (Some(sl), Some(el)) = (hunk.start_line, hunk.end_line) {
+        if sl > el {
+            return Err(format!(
+                "Invalid line range: startLine ({sl}) > endLine ({el})"
+            ));
+        }
+    }
+
     if hunk.replace_all {
         if target.chars().count() < 2 {
             return Err("`replaceAll: true` requires a `target` of at least 2 characters".into());
         }
         let (lo_byte, hi_byte) = if let (Some(sl), Some(el)) = (hunk.start_line, hunk.end_line) {
-            (
-                find_line_byte_offset(text, sl.max(1)),
-                find_line_byte_offset(text, el.saturating_add(1)),
-            )
+            let lo = find_line_byte_offset(text, sl.max(1));
+            let hi = find_line_byte_offset(text, el.saturating_add(1));
+            (lo, hi.max(lo))
         } else {
             (0, text.len())
         };
@@ -667,6 +674,19 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
             } else {
                 None
             };
+            if orig_raw_bytes.as_deref().is_some_and(is_binary_bytes) {
+                errors.push(format!(
+                    "{disp}: refused to overwrite binary file (NUL byte detected)"
+                ));
+                continue;
+            }
+            let has_bom = orig_raw_bytes
+                .as_deref()
+                .is_some_and(|b| b.starts_with(&[0xEF, 0xBB, 0xBF]));
+            let is_crlf = orig_raw_bytes
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b)).ok())
+                .is_some_and(|s| s.contains("\r\n"));
             let old_lf = orig_raw_bytes
                 .as_deref()
                 .and_then(|b| std::str::from_utf8(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b)).ok())
@@ -695,8 +715,8 @@ pub fn run_apply_edits(cwd: &Path, opts: &ApplyEditsOpts) -> ApplyEditsResult {
                 old_lf,
                 new_lf,
                 diff_preview,
-                is_crlf: false,
-                has_bom: false,
+                is_crlf,
+                has_bom,
                 is_mem,
                 summary_line: format!("CREATE {disp} ({lines_cnt} lines)"),
                 sanity_warnings: sanity,

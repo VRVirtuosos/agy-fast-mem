@@ -1226,6 +1226,7 @@ fn run_git_query(q: &SearchQuery, cwd: &Path) -> String {
     }
     let out = Command::new("git")
         .arg("--no-pager")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(cwd)
         .args([

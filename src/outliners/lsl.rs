@@ -86,7 +86,7 @@ fn extract_version_header(lines: &[&str]) -> Option<String> {
 }
 
 fn parse_func_or_event_header(code: &str) -> Option<(Option<&str>, String, String)> {
-    let trimmed = code.trim().trim_end_matches('{').trim();
+    let trimmed = code.split('{').next().unwrap_or(code).trim();
     if trimmed.is_empty() || trimmed.ends_with(';') || trimmed.contains('=') {
         return None;
     }
@@ -123,7 +123,7 @@ fn parse_func_or_event_header(code: &str) -> Option<(Option<&str>, String, Strin
 }
 
 fn parse_state_header(code: &str) -> Option<String> {
-    let trimmed = code.trim().trim_end_matches('{').trim();
+    let trimmed = code.split('{').next().unwrap_or(code).trim();
     if trimmed == "default" {
         return Some("default".to_string());
     }
@@ -138,7 +138,10 @@ fn parse_state_header(code: &str) -> Option<String> {
 
 fn parse_global_decl(code: &str) -> Option<(String, String)> {
     let trimmed = code.trim();
-    if !trimmed.ends_with(';') || trimmed.contains('(') {
+    if (!trimmed.ends_with(';') && !trimmed.contains('='))
+        || trimmed.contains('(')
+        || trimmed.contains('{')
+    {
         return None;
     }
     let mut parts = trimmed.split_whitespace();
@@ -378,6 +381,35 @@ pub fn outline_lsl(lines: &[&str], byte_len: usize) -> (Vec<Symbol>, Option<Stri
                         target_depth: 0,
                         is_state: true,
                     });
+                    // Also handle single-line `default { state_entry() { ... } }` declarations
+                    if let Some(after_brace) = trimmed.split_once('{').map(|(_, r)| r.trim()) {
+                        if let Some((None, ev_name, ev_sig)) = parse_func_or_event_header(after_brace) {
+                            if after_brace.contains('{') {
+                                event_count += 1;
+                                let st = active_state.as_deref().unwrap_or("default");
+                                let scoped = format!("{st}.{ev_name}");
+                                if !seen_events.insert(scoped.clone()) {
+                                    warnings.push(format!(
+                                        "duplicate LSL event handler `{scoped}` at L{line_no}"
+                                    ));
+                                }
+                                let ev_idx = symbols.len();
+                                symbols.push(Symbol {
+                                    kind: "event".into(),
+                                    name: scoped,
+                                    signature: format!("{st}.{ev_sig}"),
+                                    start_line: line_no,
+                                    end_line: line_no,
+                                    est_tokens: 0,
+                                });
+                                open_blocks.push(OpenBlock {
+                                    sym_idx: ev_idx,
+                                    target_depth: 1,
+                                    is_state: false,
+                                });
+                            }
+                        }
+                    }
                 } else {
                     pending = Some((PendingKind::State { name: st_name }, line_no));
                 }

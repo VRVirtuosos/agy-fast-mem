@@ -41,6 +41,7 @@ fn run_git_status_summary(workspace: &Path) -> Option<(String, Vec<String>)> {
         return None;
     }
     let output = Command::new("git")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(workspace)
         .args([

@@ -4,6 +4,26 @@ All notable updates to **`agy-fast-mem`** are documented here in clear, plain En
 
 ---
 
+## v1.3.2 — Red-Team Security, Crash Prevention & Parser Hardening
+
+**Summary:** Hardens `agy-fast-mem` against **10 real vulnerabilities, crash edge cases, and parser gaps** uncovered by an adversarial red-team audit of `v1.3.1` — keeping **6 MCP tools (`3,446 B` schemas)** and **zero new dependencies**.
+
+### Security & Crash Fixes
+- **Strict Containment Guard in `archive` (`src/memory.rs`):** Closed a path-traversal vulnerability where `archive` joined `file` directly onto `.agents/memory/`, allowing `../../...` or absolute paths to target external `.md` files or protected `INDEX.md` / `ACTIVE.md` / `local/` files. Targets are now canonicalized, strictly verified via `path_is_inside` against the project memory store, restricted to top-level topic `.md` files, and reported via clean `display_path()`.
+- **No-Panic `replaceAll` Line-Range Validation (`src/edits.rs`):** Validated `startLine <= endLine` (and `lo_byte <= hi_byte`) before slicing in `apply_single_hunk`, preventing inverted line hints with `replaceAll: true` from panicking/aborting the MCP server process.
+- **Canonicalized `PreToolUse` Secret-Guard Path Detection (`src/secrets.rs`):** `is_memory_path()` now resolves paths (and `ANTIGRAVITY_MEMORY_HOME`) through `canonicalize_nearest()`, closing lexical `.agents/./memory/` / `sub/../memory/` and symlink bypasses against Antigravity's `PreToolUse` secret guard.
+- **Multi-Match Line Scanning in `detect_secrets()` (`src/secrets.rs`):** Replaced single `.find(line)` with `.find_iter(line)` so an earlier placeholder or UUID on the same line can never mask a real secret later on that line.
+- **Single-Line Sanitization for `lesson` & `handoff` (`src/memory.rs`):** Collapsed `\r`/`\n` whitespace inside `lesson` (`symptom`, `cause`, `fix`) and `handoff` (`goal`, `next`, `blockers`) to prevent Markdown heading or fake bullet injection.
+- **Binary Overwrite Guard on `apply_edits(create: ...)` (`src/edits.rs`):** `create` now checks `is_binary_bytes()` before overwriting existing files (matching `hunks` mode) and preserves existing CRLF/UTF-8 BOM encodings when replacing existing text files.
+
+### Windows, LSL & Reliability Fixes
+- **Windows Multiline Command Guard (`src/checks.rs`):** `run_checks` on Windows now explicitly rejects commands containing embedded `\n`/`\r` instead of letting `cmd /C` silently truncate after line 1 and return exit `0`.
+- **Single-Line LSL State/Event & Multiline Global Outlining (`src/outliners/lsl.rs`):** `parse_state_header` and `parse_func_or_event_header` now handle single-line declarations (including `default { state_entry() { ... } }`), and `parse_global_decl` detects globals initialized with multi-line LSL strings.
+- **Lock-Free Read-Only Git (`src/search.rs`, `src/hooks.rs`):** Added `--no-optional-locks` to read-only `git` queries and `SessionStart` git status checks to prevent `.git/index.lock` races during concurrent commits.
+- **Clean Boundary Violation Error Paths (`src/edits.rs`):** Replaced raw `cwd_canon.display()` with `display_path(&cwd_canon)` to eliminate the last `\\?\` Windows prefix leak.
+
+---
+
 ## v1.3.1 — Real-World Dogfood Polish: Windows `cmd /S /C` Quoting, Spill-Footer Preservation & Ergonomic Memory Paths
 
 **Summary:** Fixes **4 real-world bugs** and **4 ergonomic rough edges** uncovered during live end-to-end dogfooding of `v1.3.0` on Windows and real multi-language workspaces — keeping the exact same **6 MCP tools (`3,446 B` schemas)** and **zero new dependencies**.
