@@ -4,6 +4,22 @@ All notable updates to **`agy-fast-mem`** are documented here in clear, plain En
 
 ---
 
+## v1.4.0 — Telemetry Accuracy, Dedicated Slice Budget & Memory Density Hygiene
+
+**Summary:** Upgrades `agy-fast-mem` with **6 telemetry-driven improvements** uncovered by live production ledger analysis — keeping the exact same **6 MCP tools (`3,446 B` schemas)**, **zero new dependencies**, and **100% backward compatibility** with existing `stats-base.json` / `stats.jsonl` ledgers.
+
+### Telemetry & Diagnostics Accuracy
+- **Zero Synthetic Ledger Pollution (`src/stats.rs`, `src/install.rs`):** `record_event_if()` now respects `AGY_FAST_MEM_NO_STATS=1`, and `agy-fast-mem doctor` sets it on both its synthetic `PreToolUse secret-guard` probe and its `MCP stdio` smoke test — eliminating self-test inflation of `secrets_blocked`, `memory_ops`, and `total_calls`.
+- **Per-Tool Breakdown & Ops/Call Density in `stats` (`src/stats.rs`):** `format_unified_savings_report()` now prints `({:.2} ops/call)` packing density plus a sorted `Per-tool breakdown:` line surfacing per-tool call counts, spill counts, and measured token savings (`per_tool_ops`, `per_tool_spills`, `per_tool_saved_bytes`).
+- **Realistic 46 KB `read_file`-Window Savings Metric (`src/stats.rs`, `src/slices.rs`, `src/outliners/mod.rs`):** Tracks `window_saved_bytes` (capping each unique file's baseline at Antigravity's `46,080 B` `read_file` window) alongside full-file savings and displays `vs 46KB read_file: ~N est. tok` in the stats report.
+
+### Inline Budgeting & Memory/Cache Hygiene
+- **Dedicated `max_slice_output_bytes` Cap for `read_slices` (`src/config.rs`, `src/slices.rs`, `src/templates.rs`):** Separates `read_slices` inline budgeting (default `14,400 B`, configurable globally in `config.toml` or per workspace in `.agents/agy-fast-mem.toml`, clamped `2000..=32000`) from `max_output_bytes` (`8,800 B` for `batch_search`/`quick_outline`/`apply_edits`/`run_checks`/`memory_ops`), cutting unnecessary multi-slice spill re-reads without bloating search or outline output.
+- **Byte-Size, Sectionless-File & `ACTIVE.md` Staleness Checks (`src/memory.rs`):** `memory_ops check` and `apply_edits` post-edit sanity now warn when a topic file exceeds `10.0 KB` (`~2,560 tok`) or exceeds `4.0 KB` with zero `##` headings (defeating `outline`/`read_section`), and `check_store_with_stale` now properly enforces `stale_active_days` (default `7d`) on non-IDLE `ACTIVE.md` instead of `stale_topic_days` (`45d`).
+- **7-Day TTL Auto-Pruning for `undo/` Snapshots (`src/edits.rs`):** `prune_undo_snapshots()` now removes expired undo directories older than 7 days in addition to keeping at most the last 5 snapshots.
+
+---
+
 ## v1.3.2 — Red-Team Security, Crash Prevention & Parser Hardening
 
 **Summary:** Hardens `agy-fast-mem` against **10 real vulnerabilities, crash edge cases, and parser gaps** uncovered by an adversarial red-team audit of `v1.3.1` — keeping **6 MCP tools (`3,446 B` schemas)** and **zero new dependencies**.

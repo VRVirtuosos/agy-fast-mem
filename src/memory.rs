@@ -16,6 +16,24 @@ use std::path::{Path, PathBuf};
 pub const LIMIT_INDEX: usize = 60;
 pub const LIMIT_ACTIVE: usize = 40;
 pub const LIMIT_TOPIC: usize = 150;
+pub const LIMIT_TOPIC_BYTES: usize = 10_240;
+pub const SECTIONLESS_TOPIC_BYTES: usize = 4_096;
+
+fn has_h2_heading(content: &str) -> bool {
+    let fm = parse_frontmatter(content);
+    let mut in_fence = false;
+    for line in content.lines().skip(fm.body_start_idx) {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && t.starts_with("## ") && t.len() > 3 {
+            return true;
+        }
+    }
+    false
+}
 
 pub fn global_index_md(today: &str) -> String {
     format!(
@@ -1330,7 +1348,8 @@ fn has_recognized_active_status(content: &str) -> bool {
 pub fn check_store_with_stale(
     dir: &Path,
     label: &str,
-    stale_days: i64,
+    stale_topic_days: i64,
+    stale_active_days: i64,
 ) -> (Vec<FileStat>, Vec<CheckIssue>) {
     let mut stats = Vec::new();
     let mut issues = Vec::new();
@@ -1415,6 +1434,35 @@ pub fn check_store_with_stale(
                 scope: label.into(),
                 msg: format!("{} is {line_count} lines (cap {cap})", f.rel_name),
             });
+        }
+
+        let is_topic = !is_local && f.rel_name != "INDEX.md" && f.rel_name != "ACTIVE.md";
+        if is_topic {
+            let bytes = content.len();
+            if bytes > LIMIT_TOPIC_BYTES {
+                issues.push(CheckIssue {
+                    severity: "warn".into(),
+                    scope: label.into(),
+                    msg: format!(
+                        "{} is {:.1} KB (~{} est. tok; cap {:.1} KB — split or archive)",
+                        f.rel_name,
+                        bytes as f64 / 1024.0,
+                        estimate_tokens(bytes),
+                        LIMIT_TOPIC_BYTES as f64 / 1024.0
+                    ),
+                });
+            }
+            if bytes > SECTIONLESS_TOPIC_BYTES && !has_h2_heading(&content) {
+                issues.push(CheckIssue {
+                    severity: "warn".into(),
+                    scope: label.into(),
+                    msg: format!(
+                        "{} is {:.1} KB with no ## headings (add ## sections so outline/read_section can slice it)",
+                        f.rel_name,
+                        bytes as f64 / 1024.0
+                    ),
+                });
+            }
         }
 
         if !is_local
@@ -1559,14 +1607,19 @@ pub fn check_store_with_stale(
         if f.rel_name != "INDEX.md"
             && !(f.rel_name.eq_ignore_ascii_case("ACTIVE.md") && is_active_idle(&content))
         {
+            let stale_limit = if f.rel_name.eq_ignore_ascii_case("ACTIVE.md") {
+                stale_active_days
+            } else {
+                stale_topic_days
+            };
             if let Some(dt) = extract_verified_date(&content) {
                 if let Some(age) = days_since_iso(dt) {
-                    if age > stale_days {
+                    if age > stale_limit {
                         issues.push(CheckIssue {
                             severity: "warn".into(),
                             scope: label.into(),
                             msg: format!(
-                                "{} last verified {age}d ago (>{stale_days}d)",
+                                "{} last verified {age}d ago (>{stale_limit}d)",
                                 f.rel_name
                             ),
                         });
@@ -1592,8 +1645,12 @@ pub fn check_store_with_stale(
 
 pub fn run_check(workspace: &Path) -> CheckReport {
     let cfg = Config::load_for_workspace(workspace);
-    let (mut files, mut issues) =
-        check_store_with_stale(&global_memory_dir(), "global", cfg.stale_topic_days);
+    let (mut files, mut issues) = check_store_with_stale(
+        &global_memory_dir(),
+        "global",
+        cfg.stale_topic_days,
+        cfg.stale_active_days,
+    );
     for w in cfg.warnings {
         issues.push(CheckIssue {
             severity: "warn".into(),
@@ -1602,8 +1659,12 @@ pub fn run_check(workspace: &Path) -> CheckReport {
         });
     }
     if let Some(proj_dir) = find_project_memory_dir(workspace, false) {
-        let (p_files, p_issues) =
-            check_store_with_stale(&proj_dir, "project", cfg.stale_topic_days);
+        let (p_files, p_issues) = check_store_with_stale(
+            &proj_dir,
+            "project",
+            cfg.stale_topic_days,
+            cfg.stale_active_days,
+        );
         files.extend(p_files);
         issues.extend(p_issues);
     }
@@ -1638,6 +1699,31 @@ pub fn check_memory_file_sanity_with_planned(
     };
     if line_count > cap {
         warnings.push(format!("{name} is {line_count} lines (cap {cap})"));
+    }
+    let is_local_mem = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("local"));
+    let is_topic = !is_local_mem
+        && !name.eq_ignore_ascii_case("INDEX.md")
+        && !name.eq_ignore_ascii_case("ACTIVE.md");
+    if is_topic {
+        let bytes = content.len();
+        if bytes > LIMIT_TOPIC_BYTES {
+            warnings.push(format!(
+                "{name} is {:.1} KB (~{} est. tok; cap {:.1} KB)",
+                bytes as f64 / 1024.0,
+                estimate_tokens(bytes),
+                LIMIT_TOPIC_BYTES as f64 / 1024.0
+            ));
+        }
+        if bytes > SECTIONLESS_TOPIC_BYTES && !has_h2_heading(content) {
+            warnings.push(format!(
+                "{name} is {:.1} KB with no ## headings (add ## sections for targeted slicing)",
+                bytes as f64 / 1024.0
+            ));
+        }
     }
     if let Some(dir) = path.parent() {
         let dir_c = canonicalize_nearest(dir);

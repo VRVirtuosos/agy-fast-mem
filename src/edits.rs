@@ -412,16 +412,31 @@ fn is_sensitive_filename(path: &Path) -> bool {
         || fname.contains("credential")
 }
 
+const UNDO_TTL_SECS: u64 = 7 * 24 * 3600;
+
 fn prune_undo_snapshots(max_keep: usize) {
     let root = undo_dir();
     let Ok(entries) = fs::read_dir(&root) else {
         return;
     };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let expired = ent
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .is_some_and(|age| age.as_secs() > UNDO_TTL_SECS);
+        if expired {
+            let _ = fs::remove_dir_all(&p);
+        } else {
+            dirs.push(p);
+        }
+    }
     dirs.sort();
     if dirs.len() > max_keep {
         for old in &dirs[..dirs.len() - max_keep] {

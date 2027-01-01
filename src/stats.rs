@@ -11,6 +11,9 @@ use std::io::Write;
 use std::path::Path;
 
 const COMPACT_LOG_THRESHOLD_BYTES: u64 = 256 * 1024;
+/// Antigravity built-in `read_file` byte cap per single call (45 KiB / 46,080 B),
+/// used to track realistic window-capped read savings alongside full-file savings.
+pub const READ_FILE_WINDOW_BYTES: usize = 46_080;
 const SEPARATE_DEFAULT_RULES_TOK: usize = 2066 + 390; // agy-fast default + agy-mem v1.0
 const SEPARATE_COMPACT_RULES_TOK: usize = 649 + 194; // agy-fast compact + agy-mem v1.1
 const SEPARATE_MCP_SCHEMA_TOK: usize = 2400; // typical multi-plugin verbose eager schemas
@@ -25,6 +28,8 @@ pub struct StatEvent {
     pub logical_ops: u64,
     #[serde(default)]
     pub saved_bytes: u64,
+    #[serde(default)]
+    pub window_saved_bytes: u64,
     #[serde(default)]
     pub spilled_bytes: u64,
     #[serde(default)]
@@ -59,6 +64,10 @@ pub struct CumulativeStats {
     pub tier2_reviews_avoided: u64,
     pub saved_bytes: u64,
     pub saved_est_tokens: u64,
+    #[serde(default)]
+    pub window_saved_bytes: u64,
+    #[serde(default)]
+    pub window_saved_est_tokens: u64,
     pub lsl_saved_bytes: u64,
     pub lsl_saved_est_tokens: u64,
     pub spilled_bytes_offloaded: u64,
@@ -70,6 +79,12 @@ pub struct CumulativeStats {
     pub est_seconds_saved: f64,
     pub secrets_blocked: u64,
     pub per_tool_calls: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub per_tool_ops: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub per_tool_spills: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub per_tool_saved_bytes: std::collections::BTreeMap<String, u64>,
 }
 
 impl CumulativeStats {
@@ -79,6 +94,7 @@ impl CumulativeStats {
         let avoided = ev.logical_ops.saturating_sub(ev.calls);
         self.tier2_reviews_avoided += avoided;
         self.saved_bytes += ev.saved_bytes;
+        self.window_saved_bytes += ev.window_saved_bytes;
         self.lsl_saved_bytes += ev.lsl_saved_bytes;
         self.spilled_bytes_offloaded += ev.spilled_bytes;
         self.cross_domain_batches += ev.cross_domain_batches;
@@ -86,13 +102,25 @@ impl CumulativeStats {
         self.ps_spawns_avoided += ev.ps_spawns_avoided;
         self.parallel_ms_saved += ev.parallel_ms_saved;
         self.secrets_blocked += ev.secrets_blocked;
-        if ev.calls > 0 && !ev.tool.is_empty() {
-            *self.per_tool_calls.entry(ev.tool.clone()).or_insert(0) += ev.calls;
+        if !ev.tool.is_empty() {
+            if ev.calls > 0 {
+                *self.per_tool_calls.entry(ev.tool.clone()).or_insert(0) += ev.calls;
+            }
+            if ev.logical_ops > 0 {
+                *self.per_tool_ops.entry(ev.tool.clone()).or_insert(0) += ev.logical_ops;
+            }
+            if ev.spilled_bytes > 0 {
+                *self.per_tool_spills.entry(ev.tool.clone()).or_insert(0) += 1;
+            }
+            if ev.saved_bytes > 0 {
+                *self.per_tool_saved_bytes.entry(ev.tool.clone()).or_insert(0) += ev.saved_bytes;
+            }
         }
     }
 
     fn finalize_derived(&mut self) {
         self.saved_est_tokens = (self.saved_bytes as usize).div_ceil(4) as u64;
+        self.window_saved_est_tokens = (self.window_saved_bytes as usize).div_ceil(4) as u64;
         self.lsl_saved_est_tokens = (self.lsl_saved_bytes as usize).div_ceil(4) as u64;
         self.spilled_est_tokens = (self.spilled_bytes_offloaded as usize).div_ceil(4) as u64;
         // Transparent time estimate: ~1.4s per avoided Tier-2 cloud check + ~0.45s per avoided PowerShell start
@@ -108,7 +136,7 @@ impl CumulativeStats {
 /// Appends a single tiny NDJSON stat event to `~/.gemini/cache/agy-fast-mem/stats.jsonl`
 /// when `enabled` is true (avoids re-reading `config.toml` when the caller already loaded `Config`).
 pub fn record_event_if(enabled: bool, ev: &StatEvent) {
-    if !enabled {
+    if !enabled || std::env::var_os("AGY_FAST_MEM_NO_STATS").is_some() {
         return;
     }
     let dir = cache_dir();
@@ -523,14 +551,27 @@ pub fn format_unified_savings_report(r: &UnifiedSavingsReport) -> String {
     out.push('\n');
 
     let c = &r.live_cumulative;
+    let avg_ops = if c.total_calls > 0 {
+        format!(
+            " ({:.2} ops/call)",
+            c.total_logical_ops as f64 / c.total_calls as f64
+        )
+    } else {
+        String::new()
+    };
+    let win_note = if c.window_saved_est_tokens > 0 {
+        format!("  |  vs 46KB read_file: ~{} est. tok", c.window_saved_est_tokens)
+    } else {
+        String::new()
+    };
     out.push_str("4. Live Cumulative Ledger (~/.gemini/cache/agy-fast-mem/stats.jsonl):\n");
     out.push_str(&format!(
-        "   Tool calls / logical ops packed:    {} calls / {} ops -> {} Tier-2 cloud checks avoided\n",
-        c.total_calls, c.total_logical_ops, c.tier2_reviews_avoided
+        "   Tool calls / logical ops packed:    {} calls / {} ops{} -> {} Tier-2 cloud checks avoided\n",
+        c.total_calls, c.total_logical_ops, avg_ops, c.tier2_reviews_avoided
     ));
     out.push_str(&format!(
-        "   Measured context saved (reads):     ~{} est. tok ({} B)  |  LSL/SLua: ~{} est. tok\n",
-        c.saved_est_tokens, c.saved_bytes, c.lsl_saved_est_tokens
+        "   Measured context saved (reads):     ~{} est. tok ({} B)  |  LSL/SLua: ~{} est. tok{}\n",
+        c.saved_est_tokens, c.saved_bytes, c.lsl_saved_est_tokens, win_note
     ));
     out.push_str(&format!(
         "   Spill-cap overflow kept out:        ~{} est. tok ({} B)\n",
@@ -541,9 +582,38 @@ pub fn format_unified_savings_report(r: &UnifiedSavingsReport) -> String {
         c.cross_domain_batches, c.rg_spawns_avoided, c.ps_spawns_avoided
     ));
     out.push_str(&format!(
-        "   Est. wall-clock time saved:         {:.1} s  |  Accidental secrets blocked: {}\n\n",
+        "   Est. wall-clock time saved:         {:.1} s  |  Accidental secrets blocked: {}\n",
         c.est_seconds_saved, c.secrets_blocked
     ));
+    if !c.per_tool_calls.is_empty() {
+        let mut items: Vec<(&String, u64)> =
+            c.per_tool_calls.iter().map(|(k, v)| (k, *v)).collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let parts: Vec<String> = items
+            .into_iter()
+            .map(|(tool, calls)| {
+                let spills = c.per_tool_spills.get(tool).copied().unwrap_or(0);
+                let saved_b = c.per_tool_saved_bytes.get(tool).copied().unwrap_or(0);
+                let mut extras: Vec<String> = Vec::new();
+                if spills > 0 {
+                    extras.push(format!("{spills} spills"));
+                }
+                if saved_b > 0 {
+                    extras.push(format!("~{} tok", (saved_b as usize).div_ceil(4)));
+                }
+                if extras.is_empty() {
+                    format!("{tool}={calls}")
+                } else {
+                    format!("{tool}={calls} ({})", extras.join(", "))
+                }
+            })
+            .collect();
+        out.push_str(&format!(
+            "   Per-tool breakdown:                 {}\n",
+            parts.join(" | ")
+        ));
+    }
+    out.push('\n');
 
     out.push_str("5. Projected Cumulative Savings (2 memory + 3 code lookups/session):\n");
     for p in &r.projections {

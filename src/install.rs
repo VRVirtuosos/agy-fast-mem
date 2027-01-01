@@ -740,6 +740,7 @@ fn run_shell_hook(plugin_dir: &Path, command: &str, stdin_json: &str) -> Result<
     };
     let mut child = cmd
         .current_dir(plugin_dir)
+        .env("AGY_FAST_MEM_NO_STATS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -768,6 +769,7 @@ fn smoke_test_mcp(bin: &Path, workspace: &Path) -> Result<(usize, usize, u128), 
     let mut child = Command::new(bin)
         .arg("mcp")
         .current_dir(workspace)
+        .env("AGY_FAST_MEM_NO_STATS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -889,11 +891,12 @@ pub fn cmd_doctor(workspace: &Path) -> bool {
             pass(
                 "config.toml",
                 format!(
-                    "{} (format={}, max_inject_chars={}, max_output_bytes={})",
+                    "{} (format={}, max_inject_chars={}, max_output_bytes={}, max_slice_output_bytes={})",
                     cfg_path.display(),
                     cfg.inject_format,
                     cfg.max_inject_chars,
-                    cfg.max_output_bytes
+                    cfg.max_output_bytes,
+                    cfg.max_slice_output_bytes
                 ),
             );
         } else {
@@ -1036,7 +1039,8 @@ pub fn cmd_doctor(workspace: &Path) -> bool {
     }
 
     let g_dir = global_memory_dir();
-    let (g_stats, g_issues) = check_store_with_stale(&g_dir, "global", cfg.stale_topic_days);
+    let (g_stats, g_issues) =
+        check_store_with_stale(&g_dir, "global", cfg.stale_topic_days, cfg.stale_active_days);
     let g_errs = g_issues.iter().filter(|i| i.severity == "error").count();
     if g_dir.join("INDEX.md").is_file() && g_errs == 0 {
         pass(

@@ -1851,3 +1851,100 @@ fn v1_3_2_redteam_security_and_hardening() {
         assert!(ml_out.contains("Multiline commands are not supported"), "missing multiline warning: {ml_out}");
     }
 }
+
+#[test]
+fn v1_4_telemetry_slice_cap_and_memory_hygiene() {
+    let sb = Sandbox::new("v14_telemetry_hygiene");
+    let ws = &sb.project_dir;
+
+    // Install plugin so `doctor` can exercise real hook + MCP smoke probes
+    let (ic, _, ie) = run_bin(&sb, &["install", "--skip-doctor"], None);
+    assert_eq!(ic, 0, "install failed: {ie}");
+    let (init_c, _, init_e) = run_bin(
+        &sb,
+        &[
+            "--cli",
+            "memory",
+            &json!({"cwd": ws.to_string_lossy(), "ops": [{"action": "init"}]}).to_string(),
+        ],
+        None,
+    );
+    assert_eq!(init_c, 0, "init failed: {init_e}");
+
+    // Reset ledger so we start from an exact zero baseline
+    let (rc, _, re) = run_bin(&sb, &["stats", "--reset"], None);
+    assert_eq!(rc, 0, "stats reset failed: {re}");
+
+    // 1. Running `doctor` must NOT pollute stats.jsonl (neither secrets_blocked nor memory_ops calls)
+    let (dc, d_out, de) = run_bin(&sb, &["doctor", &ws.to_string_lossy()], None);
+    assert_eq!(dc, 0, "doctor failed: {de}\n{d_out}");
+    let (sc0, s0_out, _) = run_bin(&sb, &["stats", &ws.to_string_lossy()], None);
+    assert_eq!(sc0, 0);
+    assert!(
+        s0_out.contains("0 calls / 0 ops") && s0_out.contains("Accidental secrets blocked: 0"),
+        "doctor polluted live stats ledger:\n{s0_out}"
+    );
+
+    // 2. Dedicated `max_slice_output_bytes` default (14400 B) fits a ~10.5 KB slice inline without spilling
+    let mut big_src = String::new();
+    for i in 1..=220 {
+        big_src.push_str(&format!("fn func_{i:03}() {{ let v = {i}; /* padding text to hit ~10.5KB */ }}\n"));
+    }
+    fs::write(ws.join("big.rs"), &big_src).unwrap();
+    let slice_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "lineRanges": [{"path": "big.rs", "start": 1, "end": 140}]
+    })
+    .to_string();
+    let (slc, sl_out, sle) = run_bin(&sb, &["--cli", "slice", &slice_args], None);
+    assert_eq!(slc, 0, "slice failed: {sle}");
+    assert!(
+        !sl_out.contains("saved:"),
+        "10.5 KB read_slices should fit inside 14400 B default max_slice_output_bytes without spilling:\n{sl_out}"
+    );
+
+    // Workspace override `max_slice_output_bytes = 3000` forces spill & increments per_tool_spills
+    fs::write(
+        ws.join(".agents/agy-fast-mem.toml"),
+        "max_slice_output_bytes = 3000\n",
+    )
+    .unwrap();
+    let (slc2, sl_out2, sle2) = run_bin(&sb, &["--cli", "slice", &slice_args], None);
+    assert_eq!(slc2, 0, "slice2 failed: {sle2}");
+    assert!(
+        sl_out2.contains("saved:") || sl_out2.contains("spilled"),
+        "workspace max_slice_output_bytes=3000 override should spill:\n{sl_out2}"
+    );
+
+    // 3. Stats report surfaces ops/call density, vs 46KB read_file metric, and Per-tool breakdown with spills
+    let (sc1, s1_out, _) = run_bin(&sb, &["stats", &ws.to_string_lossy()], None);
+    assert_eq!(sc1, 0);
+    assert!(s1_out.contains("ops/call)"), "missing ops/call density: {s1_out}");
+    assert!(s1_out.contains("vs 46KB read_file:"), "missing 46KB window metric: {s1_out}");
+    assert!(
+        s1_out.contains("Per-tool breakdown:") && s1_out.contains("read_slices=2 (1 spills,"),
+        "missing per-tool breakdown with spill count:\n{s1_out}"
+    );
+
+    // 4. `memory_ops check` warns on >10KB topic file, >4KB sectionless topic file, and ACTIVE.md > stale_active_days (7d)
+    let blob_topic = format!(
+        "# Dense Topic\n\n_Last updated: 2027-01-01_\n\n{}",
+        "- [2027-01-01] **Dense bullet** -> ".to_string() + &"x".repeat(11_000) + "\n"
+    );
+    fs::write(ws.join(".agents/memory/dense.md"), &blob_topic).unwrap();
+    fs::write(
+        ws.join(".agents/memory/ACTIVE.md"),
+        "# Active Hand-Off\nStatus: ACTIVE\nUpdated: 2020-01-01\n\n## Current Goal\nOld task\n",
+    )
+    .unwrap();
+    let check_args = json!({
+        "cwd": ws.to_string_lossy(),
+        "ops": [{"action": "check"}]
+    })
+    .to_string();
+    let (chc, ch_out, che) = run_bin(&sb, &["--cli", "memory", &check_args], None);
+    assert_eq!(chc, 0, "memory check failed: {che}");
+    assert!(ch_out.contains("cap 10.0 KB"), "missing byte-size warning: {ch_out}");
+    assert!(ch_out.contains("no ## headings"), "missing sectionless topic warning: {ch_out}");
+    assert!(ch_out.contains("ACTIVE.md last verified") && ch_out.contains("(>7d)"), "missing ACTIVE.md 7d stale warning: {ch_out}");
+}

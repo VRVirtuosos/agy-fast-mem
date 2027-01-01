@@ -11,6 +11,7 @@ pub struct Config {
     pub stale_active_days: i64,
     pub default_context_max_chars: usize,
     pub max_output_bytes: usize,
+    pub max_slice_output_bytes: usize,
     pub enable_spill: bool,
     pub stats_tracking: bool,
     pub warnings: Vec<String>,
@@ -28,6 +29,7 @@ impl Default for Config {
             stale_active_days: 7,
             default_context_max_chars: 1200,
             max_output_bytes: 8800,
+            max_slice_output_bytes: 14_400,
             enable_spill: true,
             stats_tracking: true,
             warnings: Vec::new(),
@@ -146,6 +148,12 @@ impl Config {
                         "config.toml:{line_no}: max_output_bytes must be an integer (got \"{val}\")"
                     )),
                 },
+                "max_slice_output_bytes" => match val.parse::<usize>() {
+                    Ok(n) => cfg.max_slice_output_bytes = n.clamp(2000, 32_000),
+                    Err(_) => cfg.warnings.push(format!(
+                        "config.toml:{line_no}: max_slice_output_bytes must be an integer (got \"{val}\")"
+                    )),
+                },
                 "enable_spill" => match parse_bool(&val) {
                     Some(b) => cfg.enable_spill = b,
                     None => cfg.warnings.push(format!(
@@ -204,6 +212,11 @@ impl Config {
                 "max_output_bytes" => {
                     if let Ok(n) = val.parse::<usize>() {
                         cfg.max_output_bytes = n.clamp(2000, 32_000);
+                    }
+                }
+                "max_slice_output_bytes" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        cfg.max_slice_output_bytes = n.clamp(2000, 32_000);
                     }
                 }
                 "stale_topic_days" => {

@@ -8,7 +8,7 @@ use crate::paths::{
     clamp_preserving_footer, display_path, enforce_inline_cap, estimate_tokens, normalize_slashes,
     read_text_safe, write_spill, SafeTextRead, DEFAULT_MAX_FILE_BYTES,
 };
-use crate::stats::{record_event_if, CodeSampleMetric, StatEvent};
+use crate::stats::{record_event_if, CodeSampleMetric, StatEvent, READ_FILE_WINDOW_BYTES};
 use ignore::overrides::OverrideBuilder;
 use ignore::WalkBuilder;
 use rayon::prelude::*;
@@ -297,6 +297,7 @@ pub fn run_outline_batch(
     let mut full_out = String::new();
     let mut files_ok = 0usize;
     let mut raw_bytes = 0usize;
+    let mut window_raw_bytes = 0usize;
     let mut lsl_raw = 0usize;
     let mut lsl_out = 0usize;
 
@@ -305,6 +306,7 @@ pub fn run_outline_batch(
             Ok(fo) => {
                 files_ok += 1;
                 raw_bytes += fo.byte_len;
+                window_raw_bytes += fo.byte_len.min(READ_FILE_WINDOW_BYTES);
                 let formatted = format_outline(fo, mode);
                 if is_lsl_or_slua(&fo.lang) {
                     lsl_raw += fo.byte_len;
@@ -380,6 +382,7 @@ pub fn run_outline_batch(
     };
     let returned_bytes = inline_text.len();
     let saved_bytes = raw_bytes.saturating_sub(returned_bytes);
+    let window_saved_bytes = window_raw_bytes.saturating_sub(returned_bytes);
     let lsl_saved_bytes = lsl_raw.saturating_sub(lsl_out).min(saved_bytes);
 
     let saved_pct = if raw_bytes == 0 {
@@ -405,6 +408,7 @@ pub fn run_outline_batch(
             calls: 1,
             logical_ops: capped.len().max(1) as u64,
             saved_bytes: saved_bytes as u64,
+            window_saved_bytes: window_saved_bytes as u64,
             spilled_bytes: spilled_bytes as u64,
             lsl_saved_bytes: lsl_saved_bytes as u64,
             ..Default::default()

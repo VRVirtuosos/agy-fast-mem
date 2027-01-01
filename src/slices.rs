@@ -6,7 +6,7 @@ use crate::paths::{
     clamp_preserving_footer, display_path, enforce_inline_cap, estimate_tokens, normalize_slashes,
     read_text_safe, unix_now_secs, write_spill, SafeTextRead, DEFAULT_MAX_FILE_BYTES,
 };
-use crate::stats::{record_event_if, StatEvent};
+use crate::stats::{record_event_if, StatEvent, READ_FILE_WINDOW_BYTES};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -94,7 +94,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
     let cfg = Config::load_for_workspace(cwd);
     let max_bytes = req
         .max_bytes
-        .unwrap_or(cfg.max_output_bytes)
+        .unwrap_or(cfg.max_slice_output_bytes)
         .clamp(1000, 32_000);
     let pad = req.pad_lines.min(12);
 
@@ -197,6 +197,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
     let mut blocks: Vec<String> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     let mut raw_bytes = 0usize;
+    let mut window_raw_bytes = 0usize;
     let mut lsl_raw_bytes = 0usize;
     let mut lsl_out_bytes = 0usize;
 
@@ -208,6 +209,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
             Ok((text, byte_len)) => {
                 if seen_files.insert(disp.clone()) {
                     raw_bytes += byte_len;
+                    window_raw_bytes += byte_len.min(READ_FILE_WINDOW_BYTES);
                     if is_lsl_or_slua(lang) {
                         lsl_raw_bytes += byte_len;
                     }
@@ -271,6 +273,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
             Ok((text, byte_len)) => {
                 if seen_files.insert(disp.clone()) {
                     raw_bytes += byte_len;
+                    window_raw_bytes += byte_len.min(READ_FILE_WINDOW_BYTES);
                     if is_lsl_or_slua(lang) {
                         lsl_raw_bytes += byte_len;
                     }
@@ -373,6 +376,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
     };
     let returned_bytes = inline.len();
     let saved_bytes = raw_bytes.saturating_sub(returned_bytes);
+    let window_saved_bytes = window_raw_bytes.saturating_sub(returned_bytes);
     let lsl_saved_bytes = lsl_raw_bytes.saturating_sub(lsl_out_bytes).min(saved_bytes);
     let saved_pct = if raw_bytes == 0 {
         0.0
@@ -396,6 +400,7 @@ pub fn run_read_slices(cwd: &Path, req: &SliceRequest) -> ReadSlicesResult {
             calls: 1,
             logical_ops: logical_ops.max(1) as u64,
             saved_bytes: saved_bytes as u64,
+            window_saved_bytes: window_saved_bytes as u64,
             spilled_bytes: spilled_bytes as u64,
             lsl_saved_bytes: lsl_saved_bytes as u64,
             ..Default::default()
